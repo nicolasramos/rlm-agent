@@ -265,14 +265,63 @@ test("codex: a --dir Codex never reads is reported as NOT active, with no decoy 
   }
 });
 
+test("codex: a foreign table next to our own managed block is reported, not blessed", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "rlm-install-"));
+  try {
+    mkdirSync(join(tmp, "empty-bin"), { recursive: true });
+    mkdirSync(join(tmp, ".codex"), { recursive: true });
+    // The exact state an older installer could leave behind: a table written by
+    // hand plus the managed block. Two tables is invalid TOML and Codex will not
+    // start, so replacing our block and printing "✓ written" would be a lie.
+    const file = join(tmp, ".codex", "config.toml");
+    const before = [
+      'model = "gpt-5-codex"',
+      "",
+      "[mcp_servers.rlm]",
+      'command = "/usr/bin/python3"',
+      'args = ["/old/server.py"]',
+      "",
+      "# rlm-agent:start — managed by rlm-agent; this block is replaced on reinstall",
+      "[mcp_servers.rlm]",
+      'command = "/usr/bin/python3"',
+      'args = ["/new/server.py"]',
+      "# rlm-agent:end",
+      "",
+    ].join("\n");
+    writeFileSync(file, before);
+
+    const r = run(["--editor", "codex"], NO_CODEX(tmp));
+    const out = r.stdout + r.stderr;
+    assert.doesNotMatch(out, /✓ \[mcp_servers\.rlm\] written/, `blessed a config it left duplicated:\n${out}`);
+    assert.doesNotMatch(out, /Restart Codex/, "promised activation on a config Codex refuses to load");
+    assert.match(out, /✗|NOT active/, `the duplicate table was not reported:\n${out}`);
+    assert.equal(readFileSync(file, "utf-8"), before, "the invalid config was modified instead of reported");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("an option without its value is a usage error, not a Node stack trace", () => {
   const tmp = mkdtempSync(join(tmpdir(), "rlm-install-"));
   try {
-    const r = run(["--editor", "codex", "--dir"], { env: { HOME: tmp } });
-    assert.notEqual(r.status, 0, "`--dir` with no value must not exit 0");
-    const out = r.stdout + r.stderr;
-    assert.doesNotMatch(out, /TypeError|node:internal|at main/, `leaked a stack trace:\n${out}`);
-    assert.match(out, /--dir needs a value/, "the missing value was not named");
+    const cases = [
+      { argv: ["--editor", "codex", "--dir"], flag: "--dir" },
+      { argv: ["--editor", "codex", "--project"], flag: "--project" },
+      { argv: ["--editor"], flag: "--editor" },
+    ];
+    for (const { argv, flag } of cases) {
+      const r = run(argv, { env: { HOME: tmp } });
+      const out = r.stdout + r.stderr;
+      assert.notEqual(r.status, 0, `\`${flag}\` with no value must not exit 0`);
+      assert.doesNotMatch(out, /TypeError|node:internal|at main/, `leaked a stack trace for ${flag}:\n${out}`);
+      assert.match(out, new RegExp(`${flag} needs a value`), `the missing value was not named for ${flag}`);
+      if (flag === "--editor") {
+        // --editor takes an editor name, not a path: the example must fit it.
+        assert.doesNotMatch(out, /<path>/, `the --editor example asks for a path:\n${out}`);
+      } else {
+        assert.match(out, /<path>/, `the ${flag} example does not mention a path`);
+      }
+    }
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

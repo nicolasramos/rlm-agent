@@ -421,30 +421,35 @@ function upsertCodexToml(base) {
     TOML_END,
   ].join("\n");
   let current = existsSync(file) ? readFileSync(file, "utf-8") : "";
+  // Count BEFORE looking for our own markers: a config that holds a foreign table
+  // next to our managed block is the state an older installer could leave behind,
+  // and replacing our block there would still leave two tables — invalid TOML that
+  // Codex refuses to load, reported as a success.
+  const tables = countRlmTomlTables(current);
+  const manual = `codex mcp add rlm -- ${pythonBin()} ${serverPath(base)}`;
+  if (tables > 1) {
+    return {
+      level: "fail",
+      problem: `${file} declares [mcp_servers.rlm] ${tables} times — Codex will refuse to start`,
+      hint: `Remove the duplicate tables, keeping one that runs: ${manual}`,
+    };
+  }
   const s = current.indexOf(TOML_START);
   const e = current.indexOf(TOML_END);
   if (s >= 0 && e > s) {
-    // Our own block from a previous run: replace it, so reinstalling is idempotent.
+    // Our own block and nothing else: replace it, so reinstalling is idempotent.
     writeFileSync(file, current.slice(0, s) + block + current.slice(e + TOML_END.length));
     console.log(`  ✓ [mcp_servers.rlm] written to ${file}`);
     return { level: "ok" };
   }
-  const tables = countRlmTomlTables(current);
-  if (tables > 0) {
+  if (tables === 1) {
     // Somebody already registered the server (by hand, or with `codex mcp add`).
     // Appending would duplicate the table and break Codex's config outright.
-    const manual = `codex mcp add rlm -- ${pythonBin()} ${serverPath(base)}`;
-    return tables > 1
-      ? {
-          level: "fail",
-          problem: `${file} declares [mcp_servers.rlm] ${tables} times — Codex will refuse to start`,
-          hint: `Remove the duplicate tables, keeping one that runs: ${manual}`,
-        }
-      : {
-          level: "warn",
-          problem: `${file} already configures the rlm server; RLM did not modify it`,
-          hint: `Verify it points at ${serverPath(base)} (or run: ${manual})`,
-        };
+    return {
+      level: "warn",
+      problem: `${file} already configures the rlm server; RLM did not modify it`,
+      hint: `Verify it points at ${serverPath(base)} (or run: ${manual})`,
+    };
   }
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, current.trimEnd() + (current.trim() ? "\n\n" : "") + block + "\n");
@@ -519,20 +524,27 @@ function enableHermesPlugin(base) {
 
 async function main() {
   const args = process.argv.slice(2);
+
+  // Validate before anything resolves a value: `resolve(undefined)` throws a
+  // TypeError stack trace, which is not a usage error. The example has to fit the
+  // flag — `--editor` takes an editor name, not a path.
+  const EXAMPLE = {
+    "--editor": "<claude|codex|copilot|opencode|pi|hermes>",
+    "--dir": "<path>",
+    "--project": "<path>",
+  };
+  for (const flag of Object.keys(EXAMPLE)) {
+    const i = args.indexOf(flag);
+    if (i >= 0 && (!args[i + 1] || args[i + 1].startsWith("--"))) {
+      console.error(`✗ ${flag} needs a value, e.g. rlm-agent-install ${flag} ${EXAMPLE[flag]}`);
+      process.exit(2);
+    }
+  }
+
   const editorArg = args.indexOf("--editor");
   const dirArg = args.indexOf("--dir");
   const projectArg = args.indexOf("--project");
   const opts = { project: projectArg >= 0 ? resolve(args[projectArg + 1]) : null };
-
-  // A flag without its value used to reach resolve(undefined) and surface as a
-  // Node stack trace. Name the missing value instead.
-  for (const flag of ["--editor", "--dir", "--project"]) {
-    const i = args.indexOf(flag);
-    if (i >= 0 && (!args[i + 1] || args[i + 1].startsWith("--"))) {
-      console.error(`✗ ${flag} needs a value, e.g. rlm-agent-install ${flag} <path>`);
-      process.exit(2);
-    }
-  }
 
   const present = detectPresent();
   const allKeys = Object.keys(EDITORS);
