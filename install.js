@@ -130,33 +130,61 @@ function serverPath(base) {
   return join(base, "rlm", "server.py");
 }
 
-/**
- * Register the MCP server with an editor CLI when it is installed. Returns true
- * when the registration ran, false when the user has to run the printed command
- * (or edit the printed config) themselves.
- */
-function registerWithCli(bin, args, manualHint, listArgs) {
-  if (!have(bin)) {
-    console.log(`  ! ${bin} not found on PATH — register manually:`);
-    console.log(`      ${manualHint}`);
+/** True when the editor's own listing already shows the rlm server. */
+function listsWith(bin, listArgs) {
+  try {
+    const r = spawnSync(bin, listArgs, { encoding: "utf-8", timeout: 60000 });
+    return r.status === 0 && /\brlm\b/.test(r.stdout || "");
+  } catch {
     return false;
   }
+}
+
+/**
+ * Register the MCP server with an editor CLI when it is installed.
+ *
+ * Returns what the caller needs in order to tell the truth about activation:
+ *   { level: "ok" }                    the editor lists the server
+ *   { level: "warn", problem }         the add command exited 0 but is not listed
+ *   { level: "fail", problem, hint }   nothing was registered (no CLI, or it errored)
+ *
+ * Only "ok" — or a working fallback the caller reports as ok — means the editor
+ * will actually see the tools. Copying files under the editor's directory
+ * registers nothing by itself, so a "fail" must never be printed as a success.
+ */
+function registerWithCli(bin, args, manualHint, listArgs) {
+  // The caller (installEditor) prints the verdict and the hint; printing it here
+  // too made every failure say the manual command twice.
+  if (!have(bin)) {
+    return {
+      level: "fail",
+      problem: `the \`${bin}\` CLI is not on PATH, so the MCP server was never registered`,
+      hint: `register it manually: ${manualHint}`,
+    };
+  }
   // Reinstalling must not fail with "already exists" and print a scary warning.
-  if (listArgs) {
-    const listed = spawnSync(bin, listArgs, { encoding: "utf-8" });
-    if (listed.status === 0 && /\brlm\b/.test(listed.stdout)) {
-      console.log(`  ✓ already registered with ${bin}`);
-      return true;
-    }
+  if (listArgs && listsWith(bin, listArgs)) {
+    console.log(`  ✓ already registered with ${bin}`);
+    return { level: "ok" };
   }
   const r = spawnSync(bin, args, { stdio: "inherit" });
   if (r.status !== 0) {
-    console.log(`  ! \`${bin} ${args.join(" ")}\` failed — register manually:`);
-    console.log(`      ${manualHint}`);
-    return false;
+    return {
+      level: "fail",
+      problem: `\`${bin} mcp add\` exited with status ${r.status}`,
+      hint: `register it manually: ${manualHint}`,
+    };
+  }
+  // An editor that accepts the command but does not persist it would otherwise
+  // look like a success. Confirm against the editor's own listing.
+  if (listArgs && !listsWith(bin, listArgs)) {
+    return {
+      level: "warn",
+      problem: `\`${bin}\` accepted the registration but does not list "rlm" — confirm with \`${bin} ${listArgs.join(" ")}\``,
+    };
   }
   console.log(`  ✓ registered with ${bin}`);
-  return true;
+  return { level: "ok" };
 }
 
 // ─── Editor definitions ──────────────────────────────────────────────────────
@@ -213,14 +241,18 @@ const EDITORS = {
       { src: join(here, "adapters", "mcp", "claude_hook.py"), dest: join(base, "rlm", "claude_hook.py") },
     ],
     instructions: (base) => upsertBlock(join(base, "CLAUDE.md"), instructions()),
+    // Claude Code reads its MCP servers from the user config that `claude mcp
+    // add` writes. The files below activate nothing on their own, so the
+    // registration is what decides whether this install is a success.
     postInstall: (base) => {
-      registerWithCli(
+      const registered = registerWithCli(
         "claude",
         ["mcp", "add", "--scope", "user", "rlm", "--", pythonBin(), serverPath(base)],
         `claude mcp add --scope user rlm -- ${pythonBin()} ${serverPath(base)}`,
         ["mcp", "list"],
       );
       installClaudeHooks(base);
+      return registered;
     },
     restart: "Restart Claude Code (or /mcp to check the server) to activate.",
   },
@@ -239,7 +271,23 @@ const EDITORS = {
         `codex mcp add rlm -- ${pythonBin()} ${serverPath(base)}`,
         ["mcp", "list"],
       );
-      if (!registered) upsertCodexToml(base);
+      if (registered.level === "fail") {
+        // No usable `codex` CLI: fall back to the config file Codex reads on its
+        // own — but only when `base` IS that directory. A config.toml written
+        // anywhere else is a decoy Codex never opens, and appending a second
+        // [mcp_servers.rlm] table would invalidate the file (upsertCodexToml
+        // detects that and reports it instead of writing).
+        if (resolve(base) !== codexConfigDir()) {
+          return {
+            level: "fail",
+            problem:
+              `the codex CLI is not available and ${base} is not the directory Codex reads`,
+            hint: `Register where Codex looks: codex mcp add rlm -- ${pythonBin()} ${serverPath(base)} (config: ${join(codexConfigDir(), "config.toml")})`,
+          };
+        }
+        return upsertCodexToml(base);
+      }
+      return registered;
     },
     restart: "Restart Codex to activate.",
   },
@@ -296,19 +344,35 @@ function installEditor(key, baseDir, opts = {}) {
       console.log(`  ⚠ usage rules not installed: ${e.message}`);
     }
   }
+  // What postInstall learned about activation. Files on disk are not activation:
+  // an editor only sees the tools once it has been told about the server.
+  let activation = null;
   if (def.postInstall) {
     try {
-      def.postInstall(baseDir);
+      activation = def.postInstall(baseDir) || null;
     } catch (e) {
-      console.log(`  ⚠ ${e.message}`);
+      activation = { level: "fail", problem: e.message };
     }
   }
-  console.log(`  ${def.restart}`);
+  if (activation && activation.level === "fail") {
+    console.log(`  ✗ ${def.label} is NOT active: ${activation.problem}.`);
+    console.log(`    RLM's tools will not appear in ${def.label} until that is fixed.`);
+    if (activation.hint) console.log(`      ${activation.hint}`);
+  } else {
+    if (activation && activation.level === "warn") {
+      console.log(`  ⚠ ${activation.problem}`);
+      if (activation.hint) console.log(`    ${activation.hint}`);
+    }
+    console.log(`  ${def.restart}`);
+  }
 }
 
 // Claude Code hooks: SessionStart injects the kernel variable list, PreCompact
-// feeds the compaction summary. Hooks run in their own process, so they read the
-// state summary the MCP server writes after every cell.
+// feeds the compaction summary, PostToolUse runs the watch guard that folds an
+// oversized tool output into the context lake. Hooks run in their own process,
+// so the first two read the state summary the MCP server writes after every cell.
+const CLAUDE_HOOK_EVENTS = ["SessionStart", "PreCompact", "PostToolUse"];
+
 function installClaudeHooks(base) {
   const hook = join(base, "rlm", "claude_hook.py");
   const command = `${pythonBin()} ${hook}`;
@@ -316,7 +380,7 @@ function installClaudeHooks(base) {
   try {
     upsertJson(file, (data) => {
       data.hooks = data.hooks || {};
-      for (const event of ["SessionStart", "PreCompact"]) {
+      for (const event of CLAUDE_HOOK_EVENTS) {
         const entries = Array.isArray(data.hooks[event]) ? data.hooks[event] : [];
         const already = JSON.stringify(entries).includes("claude_hook.py");
         if (!already) entries.push({ hooks: [{ type: "command", command }] });
@@ -326,13 +390,33 @@ function installClaudeHooks(base) {
     console.log(`  ✓ hooks registered in ${file}`);
   } catch (e) {
     console.log(`  ⚠ hooks not registered: ${e.message}`);
-    console.log(`     Add to ${file} by hand: "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "${command}"}]}], "PreCompact": [{"hooks": [{"type": "command", "command": "${command}"}]}]}`);
+    const manual = CLAUDE_HOOK_EVENTS
+      .map((event) => `"${event}": [{"hooks": [{"type": "command", "command": "${command}"}]}]`)
+      .join(", ");
+    console.log(`     Add to ${file} by hand: "hooks": {${manual}}`);
   }
 }
 
 const TOML_START = "# rlm-agent:start — managed by rlm-agent; this block is replaced on reinstall";
 const TOML_END = "# rlm-agent:end";
 
+// Codex reads exactly one user-level config: $CODEX_HOME/config.toml, which
+// defaults to ~/.codex/config.toml. There is no project-local config, so a --dir
+// pointing anywhere else would produce a file Codex never reads.
+function codexConfigDir() {
+  return resolve(process.env.CODEX_HOME || join(HOME, ".codex"));
+}
+
+// Count `[mcp_servers.rlm]` table headers. A second declaration of the same
+// table makes the file invalid TOML, and Codex then refuses to load its
+// configuration at all — so this count decides whether RLM may append.
+function countRlmTomlTables(text) {
+  return (text.match(/^[ \t]*\[[ \t]*mcp_servers[ \t]*\.[ \t]*rlm[ \t]*\][ \t]*(?:#.*)?$/gm) || []).length;
+}
+
+// Returns the same {level, problem, hint} shape as registerWithCli: the caller
+// must not claim activation unless the config Codex reads actually declares the
+// server. Nothing here ever chmods or rewrites a table RLM did not write.
 function upsertCodexToml(base) {
   const file = join(base, "config.toml");
   const block = [
@@ -343,17 +427,40 @@ function upsertCodexToml(base) {
     TOML_END,
   ].join("\n");
   let current = existsSync(file) ? readFileSync(file, "utf-8") : "";
+  // Count BEFORE looking for our own markers: a config that holds a foreign table
+  // next to our managed block is the state an older installer could leave behind,
+  // and replacing our block there would still leave two tables — invalid TOML that
+  // Codex refuses to load, reported as a success.
+  const tables = countRlmTomlTables(current);
+  const manual = `codex mcp add rlm -- ${pythonBin()} ${serverPath(base)}`;
+  if (tables > 1) {
+    return {
+      level: "fail",
+      problem: `${file} declares [mcp_servers.rlm] ${tables} times — Codex will refuse to start`,
+      hint: `Remove the duplicate tables, keeping one that runs: ${manual}`,
+    };
+  }
   const s = current.indexOf(TOML_START);
   const e = current.indexOf(TOML_END);
-  let next;
   if (s >= 0 && e > s) {
-    next = current.slice(0, s) + block + current.slice(e + TOML_END.length);
-  } else {
-    next = current.trimEnd() + (current.trim() ? "\n\n" : "") + block + "\n";
+    // Our own block and nothing else: replace it, so reinstalling is idempotent.
+    writeFileSync(file, current.slice(0, s) + block + current.slice(e + TOML_END.length));
+    console.log(`  ✓ [mcp_servers.rlm] written to ${file}`);
+    return { level: "ok" };
+  }
+  if (tables === 1) {
+    // Somebody already registered the server (by hand, or with `codex mcp add`).
+    // Appending would duplicate the table and break Codex's config outright.
+    return {
+      level: "warn",
+      problem: `${file} already configures the rlm server; RLM did not modify it`,
+      hint: `Verify it points at ${serverPath(base)} (or run: ${manual})`,
+    };
   }
   mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, next);
+  writeFileSync(file, current.trimEnd() + (current.trim() ? "\n\n" : "") + block + "\n");
   console.log(`  ✓ [mcp_servers.rlm] written to ${file}`);
+  return { level: "ok" };
 }
 
 // Hermes user plugins are opt-in via `plugins.enabled` in config.yaml. Add the
@@ -423,6 +530,23 @@ function enableHermesPlugin(base) {
 
 async function main() {
   const args = process.argv.slice(2);
+
+  // Validate before anything resolves a value: `resolve(undefined)` throws a
+  // TypeError stack trace, which is not a usage error. The example has to fit the
+  // flag — `--editor` takes an editor name, not a path.
+  const EXAMPLE = {
+    "--editor": "<claude|codex|copilot|opencode|pi|hermes>",
+    "--dir": "<path>",
+    "--project": "<path>",
+  };
+  for (const flag of Object.keys(EXAMPLE)) {
+    const i = args.indexOf(flag);
+    if (i >= 0 && (!args[i + 1] || args[i + 1].startsWith("--"))) {
+      console.error(`✗ ${flag} needs a value, e.g. rlm-agent-install ${flag} ${EXAMPLE[flag]}`);
+      process.exit(2);
+    }
+  }
+
   const editorArg = args.indexOf("--editor");
   const dirArg = args.indexOf("--dir");
   const projectArg = args.indexOf("--project");

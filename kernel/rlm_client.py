@@ -17,11 +17,12 @@ import hashlib
 import json
 import os
 import re
+import socket
 import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 DEFAULT_TIMEOUT = 120
 HARD_TIMEOUT_MS = 300_000
@@ -33,6 +34,154 @@ LAKE_GET_MAX_CHARS = 50_000
 def rlm_home() -> Path:
     env = os.environ.get("RLM_HOME")
     return Path(env).expanduser() if env else Path.home() / ".rlm"
+
+
+# ─── Private state ────────────────────────────────────────────────────────────
+# The lake and the kernel snapshot hold the user's namespace in clear text: every
+# token or credential that reached a cell ends up on disk here. Inside the state
+# root RLM therefore tightens what it creates — 0700 for directories, 0600 for
+# files — with a chmod after creation, which is what makes the mode hold under a
+# permissive umask (000) and what repairs state an older version left loose.
+#
+# Outside the state root the rule is strict: **RLM never changes the mode of a path
+# it did not create.** `RLM_LAKE_FILE` can point at a directory RLM does not own (a
+# shared lake, a volume mount) and `lake/` can hold a symlink into someone else's
+# tree, so chmodding there would reach files belonging to other users. Outside the
+# root RLM only creates: `create_private()` makes a new file with mode 0600 and an
+# existing one keeps the mode it already had.
+
+DIR_MODE = 0o700
+FILE_MODE = 0o600
+
+
+def _chmod_quietly(path: Any, mode: int) -> None:
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def _is_link(path: Any) -> bool:
+    try:
+        return os.path.islink(path)
+    except OSError:
+        return False
+
+
+def _is_shared_inode(path: Any) -> bool:
+    """True when `path` shares its inode with another name (a hardlink).
+
+    A hardlink inside `lake/` is as good as a symlink for this rule: chmodding it
+    re-permissions the other name too, which may live outside the state root.
+    """
+    try:
+        return os.stat(path).st_nlink > 1
+    except OSError:
+        return False
+
+
+def _inside_root(path: Any) -> bool:
+    """True when `path` is the state root or lives under it.
+
+    Compared on *resolved* paths: `<root>/lake` is textually inside the root even
+    when `lake` is a symlink into someone else's tree, and chmodding it would
+    follow the link. `rlm_home()` may itself be a symlink, so both sides resolve.
+    """
+    root = Path(os.path.realpath(rlm_home()))
+    resolved = Path(os.path.realpath(str(path)))
+    return resolved == root or root in resolved.parents
+
+
+def make_private_dir(path: Any) -> Path:
+    """mkdir -p `path`; tighten it (0700) only when it is inside the state root."""
+    p = Path(path)
+    p.mkdir(parents=True, exist_ok=True)
+    if _inside_root(p):
+        _chmod_quietly(p, DIR_MODE)
+        _chmod_quietly(rlm_home(), DIR_MODE)
+    return p
+
+
+def tighten(path: Any) -> None:
+    """chmod 0600 a file RLM wrote.
+
+    Only inside the state root, and never through a symlink: the link may point at
+    a file RLM has no business re-permissioning.
+    """
+    if _is_link(path) or _is_shared_inode(path) or not _inside_root(path):
+        return
+    _chmod_quietly(path, FILE_MODE)
+
+
+def create_private(path: Any, flags: int = os.O_WRONLY | os.O_CREAT | os.O_APPEND) -> None:
+    """Pre-create `path` with mode 0600 if it does not exist yet.
+
+    This is how a lake placed outside the state root (``RLM_LAKE_FILE``) stays
+    private without RLM ever chmodding a path it did not create: the mode is set at
+    creation time, and an existing file — or a symlink — is left exactly as it was.
+    """
+    p = str(path)
+    # lexists, not exists: a dangling symlink must not be followed into a tree
+    # RLM does not own (same guard kernel.py uses).
+    if os.path.lexists(p):
+        return
+    try:
+        fd = os.open(p, flags | os.O_CREAT, FILE_MODE)
+    except OSError:
+        return
+    os.close(fd)
+
+
+def tighten_snapshot(path: Any) -> None:
+    """Tighten a snapshot the kernel process just wrote.
+
+    kernel.py is standalone and never chmods (see its Private state note), so the
+    adapter that asked for the snapshot tightens both artefacts: the pickle and
+    the JSON manifest next to it.
+    """
+    p = Path(path)
+    tighten(p)
+    tighten(str(p) + ".json")
+
+
+_swept = False
+
+
+def ensure_private_state_root() -> None:
+    """Create and tighten the shared directories under the state root.
+
+    The first call in a process also sweeps what an older version left loose
+    (0644 lake entries and snapshots): a user who upgrades must not have to
+    reopen every project for their state to become private again.
+    """
+    global _swept
+    root = rlm_home()
+    for sub in ("", "lake", "state", "run"):
+        d = root / sub if sub else root
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            continue
+        # A `lake` or `state` entry that is a symlink belongs to whoever created
+        # the link: chmodding it would reach through into their tree.
+        if not _is_link(d):
+            _chmod_quietly(d, DIR_MODE)
+    if _swept:
+        return
+    _swept = True
+    for sub in ("lake", "state"):
+        d = root / sub
+        if _is_link(d) or not d.is_dir():
+            continue
+        for p in d.rglob("*"):
+            if _is_link(p):
+                continue
+            if not p.is_dir() and _is_shared_inode(p):
+                continue  # a hardlink shares its inode with a name we do not own
+            try:
+                os.chmod(p, DIR_MODE if p.is_dir() else FILE_MODE)
+            except OSError:
+                pass
 
 
 def project_key(project_dir: str) -> str:
@@ -91,6 +240,10 @@ class Kernel:
 
     def __init__(self, cwd: str):
         self.cwd = cwd
+        # Private state before anything writes: the lake and the kernel snapshot
+        # hold the user's namespace in clear text (see "Private state" above).
+        ensure_private_state_root()
+        make_private_dir(lake_file_for(cwd).parent)
         self.proc = subprocess.Popen(
             [python_bin(), str(kernel_path())],
             cwd=cwd,
@@ -211,12 +364,203 @@ class Kernel:
         return "".join(self.stderr_tail)[-2000:]
 
 
+# ─── The shared kernel broker ─────────────────────────────────────────────────
+# `adapters/cli/rlm.py` owns one broker daemon per project: it holds the kernel
+# process and answers one JSON request per connection over
+# ~/.rlm/run/<project-hash>.sock. Every adapter that needs a namespace which
+# outlives it talks to that daemon instead of spawning a kernel of its own.
+#
+# Why: an MCP server is a child of the editor and editors recycle it (Claude Code
+# does it routinely, see NRA-5680 CA-6/CA-12). A kernel owned by the server dies
+# with it and the session's variables go too. The broker is started on first use,
+# outlives every client and stops itself when idle.
+
+BROKER_START_TIMEOUT = 8.0
+BROKER_READ_TIMEOUT = 180.0
+
+
+def run_dir() -> Path:
+    # make_private_dir() tightens `run` to 0700 — but only when it really is
+    # inside the state root: a `run` that is a symlink belongs to whoever linked
+    # it, and chmodding it would reach into their tree.
+    return make_private_dir(rlm_home() / "run")
+
+
+def socket_path(project: str) -> Path:
+    return run_dir() / f"{project_key(project)}.sock"
+
+
+def log_path(project: str) -> Path:
+    return run_dir() / f"{project_key(project)}.log"
+
+
+def _broker_connect(project: str, timeout: float) -> socket.socket:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    sock.connect(str(socket_path(project)))
+    return sock
+
+
+def broker_alive(project: str, wait: float) -> bool:
+    """True when a broker answers within `wait` seconds (stale socket files do not)."""
+    deadline = time.time() + wait
+    while True:
+        try:
+            _broker_connect(project, 0.5).close()
+            return True
+        except OSError:
+            if time.time() >= deadline:
+                return False
+            time.sleep(0.05)
+
+
+def unlink_socket_if_ours(path: str, srv: socket.socket) -> None:
+    """Remove the socket only when it is still the one this process bound."""
+    try:
+        if os.stat(path).st_ino == os.fstat(srv.fileno()).st_ino:
+            os.unlink(path)
+    except OSError:
+        pass
+
+
+def ensure_broker(project: str, spawn: Callable[[str], List[str]]) -> None:
+    """Start the project's broker unless one is already answering.
+
+    Serialized with a lock, and the probe inside the lock retries for a moment on
+    purpose: a connection can be refused for a few milliseconds while a broker
+    another process just spawned finishes binding, and spawning on that first
+    refusal is exactly how two kernels end up writing the same snapshot.
+    """
+    import fcntl
+
+    lock_file = socket_path(project).with_suffix(".lock")
+    make_private_dir(lock_file.parent)
+    with open(lock_file, "w") as fh:
+        tighten(lock_file)
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            if broker_alive(project, 1.5):
+                return  # another process started it while we waited
+            log_path(project).touch()
+            tighten(log_path(project))  # the broker's stderr: it can name paths
+            with open(log_path(project), "ab") as log:  # the child keeps its own fd
+                subprocess.Popen(
+                    spawn(project),
+                    cwd=project,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log, stderr=log,
+                    start_new_session=True,
+                    env=dict(os.environ),
+                )
+            if not broker_alive(project, BROKER_START_TIMEOUT):
+                raise RuntimeError(f"kernel broker did not start; see {log_path(project)}")
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def broker_request(project: str, payload: dict, autostart: bool = True,
+                   read_timeout: float = BROKER_READ_TIMEOUT,
+                   spawn: Optional[Callable[[str], List[str]]] = None) -> dict:
+    """One request to the project's broker, starting it when nothing answers."""
+    try:
+        conn = _broker_connect(project, BROKER_START_TIMEOUT)
+    except OSError:
+        if not autostart or spawn is None:
+            raise RuntimeError("RLM kernel is not running for this project")
+        ensure_broker(project, spawn)
+        conn = _broker_connect(project, BROKER_START_TIMEOUT)
+    with conn:
+        conn.settimeout(read_timeout)
+        conn.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode())
+        buf = b""
+        while b"\n" not in buf:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    line = buf.split(b"\n", 1)[0]
+    if not line:
+        raise RuntimeError("kernel broker closed the connection")
+    return json.loads(line.decode("utf-8"))
+
+
+class BrokerKernel:
+    """The shared broker seen through the `Kernel` interface.
+
+    The four calls an adapter already makes — `execute`, `list_names`,
+    `snapshot`, `restore` — answered by the daemon that owns the kernel rather
+    than by a process of our own, so the namespace survives the client.
+
+    `shutdown()` is deliberately a no-op: the broker is shared with every other
+    adapter and with the next editor session, and stopping it here would recreate
+    exactly the state loss this class exists to prevent. It stops on its own when
+    idle, or with `rlm stop`.
+    """
+
+    def __init__(self, project: str, spawn: Optional[Callable[[str], List[str]]] = None):
+        self.project = project
+        self.spawn = spawn
+        self.closed = False
+
+    def _ask(self, payload: dict) -> dict:
+        res = broker_request(self.project, payload, spawn=self.spawn)
+        error = res.get("error")
+        # A transport-level failure answers with a message; a cell that raised
+        # answers with the kernel's own error object and is a normal result.
+        if isinstance(error, str):
+            raise RuntimeError(error)
+        return res
+
+    def execute(self, code: str, timeout: int = DEFAULT_TIMEOUT) -> dict:
+        res = self._ask({"op": "exec", "code": code, "timeout": timeout, "snapshot": True})
+        error = res.get("error") if not res.get("ok") else None
+        return {
+            "ok": bool(res.get("ok")),
+            "result": None if error else {"event": "result", "repr": res.get("repr")},
+            "error": None if not error else {
+                "event": "error",
+                "ename": error.get("name"),
+                "evalue": error.get("value"),
+                "traceback": [error.get("traceback") or ""],
+            },
+            "stdout": res.get("stdout") or "",
+            "stderr": res.get("stderr") or "",
+        }
+
+    def list_names(self) -> List[dict]:
+        return self._ask({"op": "names"}).get("names") or []
+
+    def snapshot(self, file: str) -> dict:
+        res = self._ask({"op": "snapshot"})
+        return {
+            "event": "error" if not res.get("ok") else "snapshot",
+            "names": [],
+            "count": int(res.get("names") or 0),
+            "evalue": res.get("error"),
+        }
+
+    def restore(self, file: str) -> dict:
+        res = self._ask({"op": "restore", "path": file})
+        variables = res.get("variables") or []
+        return {
+            "event": "error" if not res.get("ok") else "restore",
+            "names": [{"name": v, "type": "", "repr": ""} for v in variables],
+            "count": len(variables),
+            "evalue": res.get("error"),
+        }
+
+    def shutdown(self) -> None:
+        """Leave the broker running: it is not ours to stop."""
+        self.closed = True
+
+
 # ─── Context lake ─────────────────────────────────────────────────────────────
 
 class ContextLake:
     """Per-project JSONL context lake (append-only writes, atomic forgets)."""
 
     def __init__(self, project_dir: str):
+        ensure_private_state_root()  # also sweeps state an older version left loose
         self.file = lake_file_for(project_dir)
         self.entries: Dict[str, dict] = {}
         self.last_mtime = 0.0
@@ -243,13 +587,15 @@ class ContextLake:
                 continue
 
     def _append(self, entry: dict) -> None:
-        self.file.parent.mkdir(parents=True, exist_ok=True)
+        make_private_dir(self.file.parent)
+        create_private(self.file)  # a lake RLM creates is 0600 from the first byte
         with open(self.file, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        tighten(self.file)
 
     def _rewrite(self, removed: Optional[List[str]] = None) -> None:
         """Merge with what is on disk, then drop the keys removed locally."""
-        self.file.parent.mkdir(parents=True, exist_ok=True)
+        make_private_dir(self.file.parent)
         merged: Dict[str, dict] = {}
         if self.file.exists():
             for line in self.file.read_text(errors="replace").splitlines():
@@ -265,12 +611,29 @@ class ContextLake:
             merged[k] = e
         for k in removed or []:
             merged.pop(k, None)
+        payload = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in merged.values())
         tmp = self.file.with_suffix(".tmp")
-        tmp.write_text(
-            "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in merged.values()),
-            encoding="utf-8",
-        )
-        tmp.replace(self.file)
+        # The temp copy holds the whole lake, so it must not be born world-readable
+        # either — and outside the state root this creation-time mode is the only
+        # lever RLM has (see the Private state rule above).
+        create_private(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+        tmp.write_text(payload, encoding="utf-8")
+        tighten(tmp)  # the temp copy holds the whole lake too
+        if self.file.is_symlink() or not _inside_root(self.file):
+            # A rename would install the temp file's mode over a path RLM did not
+            # create, and would replace a symlink with a regular file. Writing in
+            # place follows the link and keeps the mode it already had — the same
+            # contract `_append` keeps by opening with "a".
+            try:
+                with open(self.file, "w", encoding="utf-8") as f:
+                    f.write(payload)
+            finally:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        else:
+            tmp.replace(self.file)  # atomic, and inside the root the file is ours
         self.last_mtime = 0.0
 
     def store(self, key: str, content: str, tags: Optional[List[str]] = None,

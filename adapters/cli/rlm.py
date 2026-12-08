@@ -32,7 +32,6 @@ from __future__ import annotations
 import json
 import os
 import socket
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -41,39 +40,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
     from rlm_client import (  # installed layout: rlm_client.py next to this file
         ContextLake, Kernel, LAKE_GET_MAX_CHARS, state_dir_for, snippet, rlm_home,
-        project_key,
+        project_key, make_private_dir, tighten, tighten_snapshot,
+        run_dir, socket_path, log_path, broker_request, ensure_broker,
+        broker_alive, unlink_socket_if_ours, BROKER_READ_TIMEOUT,
     )
 except ImportError:  # repo layout: adapters/cli/rlm.py + kernel/rlm_client.py
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "kernel"))
     from rlm_client import (  # type: ignore[no-redef]
         ContextLake, Kernel, LAKE_GET_MAX_CHARS, state_dir_for, snippet, rlm_home,
-        project_key,
+        project_key, make_private_dir, tighten, tighten_snapshot,
+        run_dir, socket_path, log_path, broker_request, ensure_broker,
+        broker_alive, unlink_socket_if_ours, BROKER_READ_TIMEOUT,
     )
 
 VERSION = "0.2.0"
 IDLE_TIMEOUT = int(os.environ.get("RLM_IDLE_TIMEOUT", "3600"))
-START_TIMEOUT = 8.0
 
 
 # ─── Paths ────────────────────────────────────────────────────────────────────
-
-def run_dir() -> Path:
-    d = rlm_home() / "run"
-    d.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(d, 0o700)
-    except OSError:
-        pass
-    return d
-
-
-def socket_path(project: str) -> Path:
-    return run_dir() / f"{project_key(project)}.sock"
-
-
-def log_path(project: str) -> Path:
-    return run_dir() / f"{project_key(project)}.log"
-
+# run_dir(), socket_path() and log_path() live in rlm_client: the MCP server
+# resolves the same socket, so the layout is defined once.
 
 def state_file(project: str, name: str) -> Path:
     return state_dir_for(project) / name
@@ -94,7 +80,7 @@ class Broker:
     def serve(self) -> int:
         # Never become a second broker for the same project: a short probe tells
         # a live server from a stale socket file.
-        if _probe(self.project, 0.2):
+        if broker_alive(self.project, 0.2):
             print("another rlm broker is already serving this project", file=sys.stderr)
             return 0
         if os.path.exists(self.path):
@@ -127,7 +113,7 @@ class Broker:
                 srv.close()
             except OSError:
                 pass
-            _unlink_if_ours(self.path, srv)
+            unlink_socket_if_ours(self.path, srv)
             self.kernel.shutdown()
         return 0
 
@@ -169,8 +155,9 @@ class Broker:
                 self._reply(conn, {"ok": True, "names": self.kernel.list_names(), "cells": self.cells})
             elif op == "snapshot":
                 path = state_file(self.project, "kernel-state.pkl")
-                path.parent.mkdir(parents=True, exist_ok=True)
+                make_private_dir(path.parent)
                 ev = self.kernel.snapshot(str(path))
+                tighten_snapshot(path)  # kernel.py creates it private but never chmods
                 self._reply(conn, {"ok": ev.get("event") != "error", "path": str(path),
                                    "names": len(ev.get("names", [])), "error": ev.get("evalue")})
             elif op == "restore":
@@ -180,7 +167,12 @@ class Broker:
                     return
                 ev = self.kernel.restore(str(path))
                 self._write_summary()
-                self._reply(conn, {"ok": ev.get("event") != "error", "names": len(ev.get("names", [])),
+                # kernel.py answers a restore with the variable *names* (strings);
+                # `variables` carries them so an MCP client can list what came back.
+                names = ev.get("names") or []
+                self._reply(conn, {"ok": ev.get("event") != "error", "names": len(names),
+                                   "variables": [n.get("name") if isinstance(n, dict) else n
+                                                 for n in names],
                                    "error": ev.get("evalue")})
             elif op == "stop":
                 self._stop = True
@@ -200,7 +192,7 @@ class Broker:
         try:
             names = self.kernel.list_names()
             target = state_file(self.project, "summary.json")
-            target.parent.mkdir(parents=True, exist_ok=True)
+            make_private_dir(target.parent)
             target.write_text(json.dumps({
                 "project": self.project,
                 "cells": self.cells,
@@ -209,6 +201,7 @@ class Broker:
                 "updated": int(time.time() * 1000),
                 "adapter": "cli",
             }, ensure_ascii=False, indent=2))
+            tighten(target)
         except Exception:
             pass
 
@@ -230,99 +223,32 @@ class Broker:
             if not names:
                 return
             path = state_file(self.project, "kernel-state.pkl")
-            path.parent.mkdir(parents=True, exist_ok=True)
+            make_private_dir(path.parent)
             self.kernel.snapshot(str(path))
+            tighten_snapshot(path)  # kernel.py creates it private but never chmods
             marker.write_text(str(time.time()))
+            tighten(marker)
         except Exception:
             pass
 
 
 # ─── Client side ──────────────────────────────────────────────────────────────
+# The wire protocol lives in rlm_client (broker_request / ensure_broker) because
+# the MCP server speaks to this same broker. This module only contributes the
+# command that starts *this* project's broker.
 
-def _connect(project: str, timeout: float = START_TIMEOUT) -> socket.socket:
-    path = socket_path(project)
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(timeout)
-    s.connect(str(path))
-    return s
-
-
-def _probe(project: str, wait: float) -> bool:
-    """True when a broker answers within `wait` seconds (stale files do not)."""
-    deadline = time.time() + wait
-    while True:
-        try:
-            s = _connect(project, timeout=0.5)
-            s.close()
-            return True
-        except OSError:
-            if time.time() >= deadline:
-                return False
-            time.sleep(0.05)
-
-
-def _unlink_if_ours(path: str, srv: socket.socket) -> None:
-    """Remove the socket only when it is still the one this process bound."""
-    try:
-        if os.stat(path).st_ino == os.fstat(srv.fileno()).st_ino:
-            os.unlink(path)
-    except OSError:
-        pass
+def _spawn(project: str) -> list:
+    return [sys.executable, str(Path(__file__).resolve()), "serve", "--project", project]
 
 
 def _request(project: str, payload: dict, autostart: bool = True,
-             read_timeout: float = 180.0) -> dict:
-    try:
-        s = _connect(project)
-    except (FileNotFoundError, ConnectionRefusedError, OSError):
-        if not autostart:
-            raise RuntimeError("RLM kernel is not running for this project")
-        _start_broker(project)
-        s = _connect(project)
-    with s:
-        s.settimeout(read_timeout)
-        s.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode())
-        buf = b""
-        while b"\n" not in buf:
-            chunk = s.recv(65536)
-            if not chunk:
-                break
-            buf += chunk
-    line = buf.split(b"\n", 1)[0]
-    if not line:
-        raise RuntimeError("kernel broker closed the connection")
-    return json.loads(line.decode("utf-8"))
+             read_timeout: float = BROKER_READ_TIMEOUT) -> dict:
+    return broker_request(project, payload, autostart=autostart,
+                          read_timeout=read_timeout, spawn=_spawn)
 
 
 def _start_broker(project: str) -> None:
-    """Start the broker, serialized with a lock so two calls cannot race.
-
-    The probe inside the lock retries for a moment on purpose: a connection can
-    be refused for a few milliseconds while a broker that another process just
-    spawned finishes binding, and spawning on that first refusal is exactly how
-    two kernels end up writing the same snapshot.
-    """
-    import fcntl
-
-    lock_file = socket_path(project).with_suffix(".lock")
-    lock_file.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock_file, "w") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        try:
-            if _probe(project, 1.5):
-                return  # another process started it while we waited
-            log = open(log_path(project), "ab")
-            subprocess.Popen(
-                [sys.executable, str(Path(__file__).resolve()), "serve", "--project", project],
-                cwd=project,
-                stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                start_new_session=True,
-                env=dict(os.environ),
-            )
-            if not _probe(project, START_TIMEOUT):
-                raise RuntimeError(f"kernel broker did not start; see {log_path(project)}")
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    ensure_broker(project, _spawn)
 
 
 def _lake(project: str) -> ContextLake:

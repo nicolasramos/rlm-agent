@@ -13,8 +13,9 @@ rlm_forget, rlm_snapshot, rlm_restore, rlm_inspect.
 Design notes
 -------------
 * Zero dependencies: JSON-RPC 2.0 over newline-delimited stdio, stdlib only.
-* One kernel process per server process; state lives in ~/.rlm so it is shared
-  between editors and survives restarts.
+* One kernel process per PROJECT, not per server: the MCP server attaches to the
+  same broker the `rlm` CLI uses (~/.rlm/run/<project>.sock), so the namespace
+  survives the editor recycling this server and is shared with every other adapter.
 * The server writes a state summary next to the snapshot after every cell so
   editor hooks that run in a SEPARATE process (Claude Code SessionStart /
   PreCompact) can report kernel variables without talking to the kernel.
@@ -37,14 +38,16 @@ from typing import Any, Dict, List, Optional
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
     from rlm_client import (  # installed layout: kernel.py + rlm_client.py next to this file
-        ContextLake, Kernel, LAKE_GET_MAX_CHARS, state_dir_for, snippet,
-        rlm_home, project_key,
+        ContextLake, BrokerKernel, LAKE_GET_MAX_CHARS, state_dir_for,
+        snippet, rlm_home, project_key, make_private_dir, tighten,
+        tighten_snapshot,
     )
 except ImportError:  # repo layout: adapters/mcp/server.py + kernel/rlm_client.py
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "kernel"))
     from rlm_client import (  # type: ignore[no-redef]
-        ContextLake, Kernel, LAKE_GET_MAX_CHARS, state_dir_for, snippet,
-        rlm_home, project_key,
+        ContextLake, BrokerKernel, LAKE_GET_MAX_CHARS, state_dir_for,
+        snippet, rlm_home, project_key, make_private_dir, tighten,
+        tighten_snapshot,
     )
 
 SERVER_NAME = "rlm"
@@ -55,7 +58,7 @@ AUTOSNAPSHOT_SECONDS = int(os.environ.get("RLM_AUTOSNAPSHOT_SECONDS", "60"))
 
 # ─── State (one server process = one editor session) ─────────────────────────
 
-_kernel: Optional[Kernel] = None
+_kernel: Optional[BrokerKernel] = None
 _kernel_cwd: Optional[str] = None
 _lakes: Dict[str, ContextLake] = {}
 
@@ -64,11 +67,35 @@ def _cwd() -> str:
     return _kernel_cwd or os.getcwd()
 
 
-def _get_kernel() -> Kernel:
+def _cli_path() -> Path:
+    """The `rlm` entry point that owns the broker.
+
+    Installed layouts put it next to this file; in the repo it lives in
+    adapters/cli. Either way it is the process that spawns the kernel.
+    """
+    here = Path(__file__).resolve().parent
+    for candidate in (here / "rlm.py", here.parent / "cli" / "rlm.py"):
+        if candidate.exists():
+            return candidate
+    raise RuntimeError("rlm CLI not found next to the MCP server")
+
+
+def _spawn_broker(project: str) -> List[str]:
+    return [sys.executable, str(_cli_path()), "serve", "--project", project]
+
+
+def _get_kernel() -> BrokerKernel:
+    """The namespace of this project, held by the broker that outlives us.
+
+    An editor recycles its stdio MCP server (Claude Code does it routinely), and
+    a kernel owned by this process dies with it. The broker in ~/.rlm/run/ is
+    started on first use and keeps the namespace between server processes, so a
+    recycled session picks up its variables again (NRA-5680 CA-6 / CA-12).
+    """
     global _kernel, _kernel_cwd
     if _kernel is None or _kernel.closed:
         _kernel_cwd = os.getcwd()
-        _kernel = Kernel(_kernel_cwd)
+        _kernel = BrokerKernel(_kernel_cwd, _spawn_broker)
     return _kernel
 
 
@@ -88,7 +115,7 @@ def _state_file(name: str) -> Path:
 def _write_summary(names: List[dict], cells: int) -> None:
     try:
         target = _state_file("summary.json")
-        target.parent.mkdir(parents=True, exist_ok=True)
+        make_private_dir(target.parent)
         target.write_text(json.dumps({
             "project": _cwd(),
             "cells": cells,
@@ -96,6 +123,7 @@ def _write_summary(names: List[dict], cells: int) -> None:
             "updated": int(time.time() * 1000),
             "snapshot": str(_state_file("kernel-state.pkl")),
         }, ensure_ascii=False, indent=2), encoding="utf-8")
+        tighten(target)
     except Exception:
         pass
 
@@ -119,7 +147,10 @@ def _after_cell() -> None:
     if now - _last_snapshot < AUTOSNAPSHOT_SECONDS:
         return
     try:
-        _get_kernel().snapshot(str(_state_file("kernel-state.pkl")))
+        file = _state_file("kernel-state.pkl")
+        make_private_dir(file.parent)
+        _get_kernel().snapshot(str(file))
+        tighten_snapshot(file)  # kernel.py creates it private but never chmods
     except Exception:
         return
     _last_snapshot = now
@@ -218,14 +249,16 @@ def _rlm_snapshot(args: dict) -> str:
     if _kernel is None:
         return "No kernel state to snapshot (ipython not used yet)."
     file = _state_file("kernel-state.pkl")
-    file.parent.mkdir(parents=True, exist_ok=True)
+    make_private_dir(file.parent)
     try:
         ev = _kernel.snapshot(str(file))
+        tighten_snapshot(file)  # kernel.py creates it private but never chmods
     except Exception as exc:
         return f"Snapshot failed: {exc}"
     if ev.get("event") == "error":
         return f"Snapshot failed: {ev.get('evalue')}"
-    return f"Snapshot saved to {file} — {len(ev.get('names', []))} variables."
+    count = ev.get("count", len(ev.get("names") or []))
+    return f"Snapshot saved to {file} — {count} variables."
 
 
 def _rlm_restore(args: dict) -> str:
@@ -238,9 +271,10 @@ def _rlm_restore(args: dict) -> str:
         return f"Restore failed: {exc}"
     if ev.get("event") == "error":
         return f"Restore failed: {ev.get('evalue')}"
-    names = ev.get("names", [])
-    _write_summary([{"name": n, "type": "", "repr": ""} for n in names[:40]], _cells)
-    return f"Restored {len(names)} variables from {file}."
+    names = [n if isinstance(n, dict) else {"name": n, "type": "", "repr": ""}
+             for n in (ev.get("names") or [])]
+    _write_summary(names[:40], _cells)
+    return f"Restored {ev.get('count', len(names))} variables from {file}."
 
 
 def _rlm_inspect(args: dict) -> str:

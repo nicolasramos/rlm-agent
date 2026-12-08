@@ -82,6 +82,63 @@ def _state_dir_for(session_id: str) -> Path:
     return Path.home() / ".hermes" / "rlm-state" / session_id
 
 
+# ─── Private state (NRA-5680, security blocker) ──────────────────────────────
+# ~/.hermes/rlm-state holds the same clear-text lake and kernel snapshots as
+# ~/.rlm, so it follows the same rule: 0700 directories, 0600 files, tightened
+# explicitly instead of inherited from the ambient umask. This plugin is copied
+# standalone into ~/.hermes/plugins/rlm/, so the helpers are self-contained.
+
+DIR_MODE = 0o700
+FILE_MODE = 0o600
+
+
+def _chmod_quietly(path, mode):
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def _state_root() -> Path:
+    return Path.home() / ".hermes" / "rlm-state"
+
+
+def _inside_root(path) -> bool:
+    """True when `path` is the state root or lives under it.
+
+    Resolved on both sides: a `lake` entry that is a symlink reads as inside the
+    root while pointing outside it, and chmodding it would follow the link.
+    """
+    root = Path(os.path.realpath(_state_root()))
+    resolved = Path(os.path.realpath(str(path)))
+    return resolved == root or root in resolved.parents
+
+
+def _private_dir(path):
+    """mkdir -p; tighten (0700) only inside the state root."""
+    p = Path(path)
+    p.mkdir(parents=True, exist_ok=True)
+    if _inside_root(p):
+        _chmod_quietly(p, DIR_MODE)
+        _chmod_quietly(_state_root(), DIR_MODE)
+
+
+def _shared_inode(path) -> bool:
+    """True when `path` shares its inode with another name (a hardlink)."""
+    try:
+        return os.stat(path).st_nlink > 1
+    except OSError:
+        return False
+
+
+def _tighten_file(path):
+    """chmod 0600 a file RLM wrote — inside the state root only, never through a
+    symlink and never a hardlink: both may lead to a file RLM does not own."""
+    if os.path.islink(path) or _shared_inode(path) or not _inside_root(path):
+        return
+    _chmod_quietly(path, FILE_MODE)
+
+
 # ─── Kernel client (JSON-lines over stdio, same protocol as kernel.py) ──────
 
 class Kernel:
@@ -235,14 +292,15 @@ class ContextLake:
                 pass
 
     def _append(self, entry):
-        self.file.parent.mkdir(parents=True, exist_ok=True)
+        _private_dir(self.file.parent)
         with open(self.file, "a") as f:
             f.write(json.dumps(entry) + "\n")
+        _tighten_file(self.file)
 
     def _rewrite(self):
         # Read current state from disk, then re-read just before writing
         # (F-2 alignment: pick up concurrent writes from kernel/other processes).
-        self.file.parent.mkdir(parents=True, exist_ok=True)
+        _private_dir(self.file.parent)
 
         # Initial read — baseline of disk entries.
         all_entries = {}
@@ -277,6 +335,7 @@ class ContextLake:
 
         lines = [json.dumps(e) for e in all_entries.values()]
         self.file.write_text("\n".join(lines) + ("\n" if lines else ""))
+        _tighten_file(self.file)
         # Force the next read to pick up the file we just wrote.
         self.last_mtime = 0
 

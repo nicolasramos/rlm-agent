@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -20,12 +21,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SERVER = ROOT / "adapters" / "mcp" / "server.py"
 HOOK = ROOT / "adapters" / "mcp" / "claude_hook.py"
+CLI = ROOT / "adapters" / "cli" / "rlm.py"
 
 
 class MCPServer:
     """Minimal JSON-RPC client over the server's stdio."""
 
     def __init__(self, cwd: str, env: dict):
+        self.cwd = cwd
+        self.env = env
         self.proc = subprocess.Popen(
             [sys.executable, str(SERVER)],
             cwd=cwd,
@@ -82,6 +86,22 @@ class MCPServer:
             self.proc.kill()
         except Exception:
             pass
+        stop_broker(self.cwd, self.env)
+
+
+def stop_broker(cwd: str, env: dict) -> None:
+    """Stop the per-project broker daemon, so one test does not leak a kernel.
+
+    The broker outlives the MCP server on purpose (that is the point of it), so a
+    test that started one has to close it itself.
+    """
+    try:
+        subprocess.run(
+            [sys.executable, str(CLI), "stop"], cwd=cwd, env=env,
+            capture_output=True, text=True, timeout=30,
+        )
+    except Exception:
+        pass
 
 
 class MCPServerTest(unittest.TestCase):
@@ -201,6 +221,42 @@ class MCPServerTest(unittest.TestCase):
         finally:
             other.close()
 
+    # ── the kernel outlives the server process (CA-6 / CA-12) ───────────────
+    def test_kernel_state_survives_server_recycling(self) -> None:
+        """Claude Code recycles its stdio MCP server; the namespace must not die with it."""
+        self.server.call("ipython", code="x = 41")
+        first = self.server.call("ipython", code="print(x + 1)")["content"][0]["text"]
+        self.assertTrue(first.startswith("42"), first)
+
+        self.server.proc.kill()  # no shutdown handshake: this is the recycle that hurts
+        self.server.proc.wait(timeout=10)
+
+        revived = MCPServer(str(self.work), self.env)
+        try:
+            out = revived.call("ipython", code="x += 1\nprint(x)")["content"][0]["text"]
+        finally:
+            revived.close()
+        self.assertNotIn("NameError", out)
+        self.assertIn("42", out)
+
+    def test_cli_and_mcp_share_one_kernel(self) -> None:
+        """The docs promise CLI and MCP see the same namespace; both directions must hold."""
+        cli = subprocess.run(
+            [sys.executable, str(CLI), "exec", "-c", "shared_var = 777"],
+            cwd=str(self.work), env=self.env, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        seen = self.server.call("ipython", code="print(shared_var)")["content"][0]["text"]
+        self.assertIn("777", seen)
+
+        self.server.call("ipython", code="from_mcp = 'hola-desde-mcp'")
+        back = subprocess.run(
+            [sys.executable, str(CLI), "exec", "-c", "print(from_mcp)"],
+            cwd=str(self.work), env=self.env, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(back.returncode, 0, back.stderr)
+        self.assertIn("hola-desde-mcp", back.stdout)
+
     # ── snapshot / restore / inspect ────────────────────────────────────────
     def test_snapshot_restore_roundtrip(self) -> None:
         self.server.call("ipython", code="import json\npayload = {'a': 1, 'b': [2, 3]}")
@@ -281,6 +337,65 @@ class ClaudeHookTest(unittest.TestCase):
         proc = subprocess.run([sys.executable, str(HOOK)], input="not json",
                               capture_output=True, text=True, timeout=30)
         self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, "")
+
+    # ── watch guard: oversized tool output (CA-11) ──────────────────────────
+    def _env(self) -> dict:
+        return {**os.environ, "RLM_HOME": str(self.home)}
+
+    def _cli(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(CLI), *args], cwd=str(self.project),
+                              env=self._env(), capture_output=True, text=True, timeout=60)
+
+    def test_post_tool_use_folds_an_oversized_output(self) -> None:
+        big = "".join(f"linea-{i:06d}\n" for i in range(16_000))  # 208,000 chars
+        out = json.loads(self._run({
+            "hook_event_name": "PostToolUse", "tool_name": "Bash", "cwd": str(self.project),
+            "tool_response": {"stdout": big, "stderr": ""},
+        }))
+        spec = out["hookSpecificOutput"]
+        self.assertEqual(spec["hookEventName"], "PostToolUse")
+        folded = spec["updatedToolOutput"]["stdout"]
+        self.assertLess(len(folded), 4_000, "the digest must stay under 4.000 characters")
+        self.assertIn("[WATCH GUARD]", folded)
+        self.assertIn("linea-000000", folded, "the head of the output must survive")
+
+        key = re.search(r"rlm_get\('([^']+)'\)", folded).group(1)
+        got = self._cli("get", key)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertIn("linea-000000", got.stdout)
+        stats = self._cli("stats")
+        self.assertIn(f"{len(big):,}", stats.stdout,
+                      "the lake must hold the whole output, not the digest")
+
+    def test_post_tool_use_keeps_a_small_output(self) -> None:
+        out = self._run({
+            "hook_event_name": "PostToolUse", "tool_name": "Bash", "cwd": str(self.project),
+            "tool_response": {"stdout": "todo bien\n", "stderr": ""},
+        })
+        self.assertEqual(out, "", "below the threshold the guard must not touch anything")
+
+    def test_post_tool_use_folds_a_plain_string_response(self) -> None:
+        big = ("y" * 99 + "\n") * 2_500  # 250,000 chars
+        out = json.loads(self._run({
+            "hook_event_name": "PostToolUse", "tool_name": "Read", "cwd": str(self.project),
+            "tool_response": big,
+        }))
+        folded = out["hookSpecificOutput"]["updatedToolOutput"]
+        self.assertIsInstance(folded, str, "a string tool_response comes back as a string")
+        self.assertLess(len(folded), 4_000)
+        key = re.search(r"rlm_get\('([^']+)'\)", folded).group(1)
+        self.assertIn("yyyy", self._cli("get", key).stdout)
+        self.assertIn(f"{len(big):,}", self._cli("stats").stdout)
+
+    def test_post_tool_use_can_be_disabled(self) -> None:
+        env = {**self._env(), "RLM_GUARD": "0"}
+        proc = subprocess.run(
+            [sys.executable, str(HOOK)], timeout=30, env=env, capture_output=True, text=True,
+            input=json.dumps({"hook_event_name": "PostToolUse", "tool_name": "Bash",
+                              "cwd": str(self.project), "tool_response": {"stdout": "z" * 210_000}}),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout, "")
 
 

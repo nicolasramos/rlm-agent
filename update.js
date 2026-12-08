@@ -47,7 +47,16 @@ function detectEditors(base) {
 
 const args = process.argv.slice(2);
 const dirIdx = args.indexOf("--dir");
-const base = dirIdx >= 0 ? resolve(args[dirIdx + 1]) : homedir();
+const dirValue = dirIdx >= 0 ? args[dirIdx + 1] : undefined;
+if (dirIdx >= 0 && (!dirValue || dirValue.startsWith("--"))) {
+  console.error("✗ --dir needs a value, e.g. rlm-agent-update --dir ~/.codex");
+  process.exit(2);
+}
+// `base` stays null unless the user asked for it: the installer resolves each
+// editor's own defaultDir() (~/.codex, ~/.claude, …), so forwarding the home
+// directory here would install every editor into <home>/rlm instead.
+const base = dirValue ? resolve(dirValue) : null;
+const detectBase = base || homedir();
 
 // 1. Check the registry for a newer version.
 let latest = current;
@@ -75,13 +84,16 @@ if (inst.status !== 0) {
 }
 
 // 2. Re-copy adapter files to every detected editor (default locations).
-const present = detectEditors(base);
+const present = detectEditors(detectBase);
 if (present.length === 0) {
   console.log("No supported editor detected — package updated, files not copied.");
   process.exit(0);
 }
 for (const key of present) {
-  const r = spawnSync("rlm-agent-install", ["--editor", key, "--dir", base], { stdio: "inherit" });
+  // No --dir unless the user gave one: the installer then uses each editor's own
+  // defaultDir(), which is where the files actually have to land.
+  const argv = base ? ["--editor", key, "--dir", base] : ["--editor", key];
+  const r = spawnSync("rlm-agent-install", argv, { stdio: "inherit" });
   if (r.status !== 0) console.warn(`⚠ re-install for ${key} failed.`);
 }
 console.log("rlm-agent updated. Restart your editor(s) to activate.");
