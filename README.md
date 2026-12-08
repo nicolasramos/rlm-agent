@@ -11,7 +11,7 @@ One repo, one installer, per-editor adapters. RLM is the paradigm from [arXiv:25
 | **OpenCode** | `adapters/opencode/rlm.ts` | Official plugin API (`@opencode-ai/plugin`) |
 | **PI (pi-mono)** | `adapters/pi/rlm.ts` | Extension API (`pi.registerTool`) |
 | **Hermes Agent** | `adapters/hermes/__init__.py` | Native Python plugin (`register(ctx)`) |
-| **Claude Code** | `adapters/mcp/server.py` | MCP stdio server + SessionStart/PreCompact hooks |
+| **Claude Code** | `adapters/mcp/server.py` | MCP stdio server + SessionStart/PreCompact/PostToolUse hooks |
 | **Codex** | `adapters/mcp/server.py` | MCP stdio server (`[mcp_servers.rlm]`) |
 | **Copilot** (VS Code + Copilot CLI) | `adapters/mcp/server.py` | MCP stdio server (`mcpServers.rlm`) |
 
@@ -72,7 +72,7 @@ Checks the npm registry for a newer version, reinstalls the package, and re-copi
 | `rlm_stats` / `rlm_forget` | Lake statistics and cleanup. | Context folding |
 | `rlm_inspect` | Report kernel variables, snapshot path and lake size without executing code. | Durable state |
 
-Plus hooks: automatic kernel snapshot + variable summary injected into the **compaction prompt** (Hermes via `register_context_engine`; OpenCode via the compaction hook; Claude Code via the `PreCompact` hook shim), RLM usage instructions in the **system prompt** (or `CLAUDE.md` / `AGENTS.md` / `copilot-instructions.md`), and kernel cleanup on session end.
+Plus hooks: automatic kernel snapshot + variable summary injected into the **compaction prompt** (Hermes via `register_context_engine`; OpenCode via the compaction hook; Claude Code via the `PreCompact` hook shim), RLM usage instructions in the **system prompt** (or `CLAUDE.md` / `AGENTS.md` / `copilot-instructions.md`), and kernel cleanup on session end. Claude Code also gets the **watch guard** on `PostToolUse`: a tool output above `RLM_GUARD_THRESHOLD_CHARS` (default 200,000) is stored in the lake and comes back to the model as a digest under 4,000 characters carrying its key.
 
 ### Subagents in MCP clients
 
@@ -141,6 +141,25 @@ Editor (OpenCode / PI / Hermes)          Editor (Claude Code / Codex / Copilot)
        ├─ rlm_store/... ──► context lake          ├─ rlm_snapshot/restore ──► ~/.rlm/state
        └─ compaction hook → snapshot + summary    └─ hooks read ~/.rlm/state summary.json
 ```
+
+## Limitations
+
+- **No programmatic subagents in Claude Code, Codex or Copilot.** `rlm`, `rlm_list` and
+  `rlm_result` are editor-native tools, and only the OpenCode, PI and Hermes adapters expose them.
+  An MCP server cannot spawn an agent inside the editor that hosts it, so those three get the
+  kernel, the lake and snapshot/restore — nothing more. For recursive work there, use the editor's
+  own subagent/task feature and hand it lake keys ("the data is in key `logs/build`, read it with
+  `rlm_get`").
+- **The output guard is not implemented for Codex.** Claude Code folds an oversized tool result
+  through its `PostToolUse` hook: the full text goes to the lake and the model receives a short
+  digest with the key. Codex has a hooks feature as well, but it is **not verified** that a Codex
+  hook can replace a tool's output before the model sees it, so nothing is promised here: on Codex
+  a large tool result reaches the prompt in full. Store it yourself with `rlm_store` and read it
+  back with `rlm_get`. OpenCode, PI and Hermes keep their own guard.
+- **One kernel per project, shared by every editor.** The namespace lives in a broker daemon under
+  `~/.rlm/run/` that outlives any single client — that is what lets a session keep its variables
+  when the editor recycles the MCP server. The flip side is that two editors open on the same
+  project share one namespace, variable names included. `rlm stop` closes the broker.
 
 ## Why RLM?
 

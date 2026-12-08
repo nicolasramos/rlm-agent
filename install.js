@@ -368,8 +368,11 @@ function installEditor(key, baseDir, opts = {}) {
 }
 
 // Claude Code hooks: SessionStart injects the kernel variable list, PreCompact
-// feeds the compaction summary. Hooks run in their own process, so they read the
-// state summary the MCP server writes after every cell.
+// feeds the compaction summary, PostToolUse runs the watch guard that folds an
+// oversized tool output into the context lake. Hooks run in their own process,
+// so the first two read the state summary the MCP server writes after every cell.
+const CLAUDE_HOOK_EVENTS = ["SessionStart", "PreCompact", "PostToolUse"];
+
 function installClaudeHooks(base) {
   const hook = join(base, "rlm", "claude_hook.py");
   const command = `${pythonBin()} ${hook}`;
@@ -377,7 +380,7 @@ function installClaudeHooks(base) {
   try {
     upsertJson(file, (data) => {
       data.hooks = data.hooks || {};
-      for (const event of ["SessionStart", "PreCompact"]) {
+      for (const event of CLAUDE_HOOK_EVENTS) {
         const entries = Array.isArray(data.hooks[event]) ? data.hooks[event] : [];
         const already = JSON.stringify(entries).includes("claude_hook.py");
         if (!already) entries.push({ hooks: [{ type: "command", command }] });
@@ -387,7 +390,10 @@ function installClaudeHooks(base) {
     console.log(`  ✓ hooks registered in ${file}`);
   } catch (e) {
     console.log(`  ⚠ hooks not registered: ${e.message}`);
-    console.log(`     Add to ${file} by hand: "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "${command}"}]}], "PreCompact": [{"hooks": [{"type": "command", "command": "${command}"}]}]}`);
+    const manual = CLAUDE_HOOK_EVENTS
+      .map((event) => `"${event}": [{"hooks": [{"type": "command", "command": "${command}"}]}]`)
+      .join(", ");
+    console.log(`     Add to ${file} by hand: "hooks": {${manual}}`);
   }
 }
 

@@ -186,11 +186,36 @@ test("claude: installing twice leaves the same files and registers once", () => 
 
     // settings.json hooks must not be duplicated by the second run.
     const settings = JSON.parse(readFileSync(join(dir, "settings.json"), "utf-8"));
-    for (const event of ["SessionStart", "PreCompact"]) {
+    for (const event of ["SessionStart", "PreCompact", "PostToolUse"]) {
       const flat = JSON.stringify(settings.hooks[event] || []);
       assert.equal(flat.split("claude_hook.py").length - 1, 1,
         `${event} hook registered more than once`);
     }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("claude: the watch guard is wired to PostToolUse, not only to the session hooks", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "rlm-install-"));
+  try {
+    const dir = join(tmp, "claude");
+    mkdirSync(dir, { recursive: true });
+    const bin = join(tmp, "bin");
+    mkdirSync(bin, { recursive: true });
+    const listFile = join(tmp, "list.txt");
+    writeFileSync(listFile, listing("rlm"));
+    stubCli("claude", bin, { logFile: join(tmp, "calls.log"), listFile });
+
+    const r = run(["--editor", "claude", "--dir", dir], {
+      env: { RLM_TEST_FAKE: "1", HOME: tmp },
+      path: `${bin}:${process.env.PATH}`,
+    });
+    assert.equal(r.status, 0, `installer exited ${r.status}: ${r.stderr}`);
+    const settings = JSON.parse(readFileSync(join(dir, "settings.json"), "utf-8"));
+    const post = settings.hooks.PostToolUse || [];
+    assert.equal(post.length, 1, "PostToolUse is not registered — the guard never runs");
+    assert.match(JSON.stringify(post), /claude_hook\.py/, "PostToolUse does not run the rlm hook");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
