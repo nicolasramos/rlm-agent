@@ -78,6 +78,32 @@ _ALWAYS_SKIP = {
     "exit", "quit", "open", "display", "rlm_lake", "emit",
 }
 
+# ─── Private state (NRA-5680, security blocker) ──────────────────────────────
+# The context lake and the kernel snapshot hold the user's namespace in clear
+# text: every token or credential that reached a cell ends up on disk here. So
+# nothing RLM writes is left to the ambient umask — 0700 for directories, 0600
+# for files. kernel.py is copied standalone into every editor's directory, so
+# these helpers are deliberately self-contained (no import from rlm_client).
+
+DIR_MODE = 0o700
+FILE_MODE = 0o600
+
+
+def _chmod_quietly(path: str, mode: int) -> None:
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def _private_dir(path: str) -> None:
+    """mkdir -p and tighten to 0700 (also tightens a dir an older version left loose)."""
+    if not path:
+        return
+    os.makedirs(path, exist_ok=True)
+    _chmod_quietly(path, DIR_MODE)
+
+
 # ─── Protocol plumbing ────────────────────────────────────────────────────────
 
 _protocol_fd: int = -1
@@ -280,15 +306,17 @@ def _snapshot(path: str) -> dict[str, Any]:
         payload = dill.dumps(ns)
     except ImportError:
         payload = pickle.dumps({k: v for k, v in ns.items() if _picklable(v)})
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    _private_dir(os.path.dirname(os.path.abspath(path)))
     with open(path, "wb") as f:
         f.write(payload)
+    _chmod_quietly(path, FILE_MODE)  # the whole namespace, in clear text
     manifest = {
         k: {"type": type(v).__name__, "repr": _safe_repr(v, MAX_NAME_REPR_CHARS)}
         for k, v in ns.items()
     }
     with open(path + ".json", "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2, default=str)
+    _chmod_quietly(path + ".json", FILE_MODE)
     return {"ok": True, "path": path, "names": sorted(manifest), "bytes": len(payload)}
 
 
@@ -376,9 +404,10 @@ class _LakeBridge:
     def _append(self, entry: dict[str, Any]) -> None:
         if not self._file:
             raise RuntimeError("context lake is not configured (RLM_LAKE_FILE unset)")
-        os.makedirs(os.path.dirname(self._file), exist_ok=True)
+        _private_dir(os.path.dirname(self._file))
         with open(self._file, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        _chmod_quietly(self._file, FILE_MODE)
 
     def store(self, key: str, content: Any, tags: list[str] | None = None) -> dict[str, Any]:
         """Store a value (str, list, dict...) in the context lake under key."""
@@ -446,7 +475,9 @@ class _LakeBridge:
             del self._entries[k]
         if removed and self._file:
             lock_path = self._file + ".lock"
+            _private_dir(os.path.dirname(lock_path))
             lock_fd = open(lock_path, "w")
+            _chmod_quietly(lock_path, FILE_MODE)
             try:
                 fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
                 # Read back the lake file under lock to get concurrent writes,
@@ -471,6 +502,7 @@ class _LakeBridge:
                 with open(self._file, "w", encoding="utf-8") as f:
                     for e in fresh.values():
                         f.write(json.dumps(e, ensure_ascii=False) + "\n")
+                _chmod_quietly(self._file, FILE_MODE)
             finally:
                 fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
                 lock_fd.close()

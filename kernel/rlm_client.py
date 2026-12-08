@@ -35,6 +35,74 @@ def rlm_home() -> Path:
     return Path(env).expanduser() if env else Path.home() / ".rlm"
 
 
+# ─── Private state ────────────────────────────────────────────────────────────
+# The lake and the kernel snapshot hold the user's namespace in clear text: every
+# token or credential that reached a cell ends up on disk here. So every path RLM
+# creates is tightened explicitly instead of inheriting the ambient umask — 0700
+# for directories, 0600 for files. chmod *after* creation is what makes that hold
+# under a permissive umask (000) as well, and it also tightens state an older
+# version left loose. Nothing outside the state root is ever chmodded.
+
+DIR_MODE = 0o700
+FILE_MODE = 0o600
+
+
+def _chmod_quietly(path: Any, mode: int) -> None:
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def make_private_dir(path: Any) -> Path:
+    """mkdir -p `path`, then tighten it (0700) and the state root above it."""
+    p = Path(path)
+    p.mkdir(parents=True, exist_ok=True)
+    _chmod_quietly(p, DIR_MODE)
+    root = rlm_home()
+    if p == root or root in p.parents:
+        _chmod_quietly(root, DIR_MODE)
+    return p
+
+
+def tighten(path: Any) -> None:
+    """chmod 0600 a file RLM just wrote (or is about to read back)."""
+    _chmod_quietly(path, FILE_MODE)
+
+
+_swept = False
+
+
+def ensure_private_state_root() -> None:
+    """Create and tighten the shared directories under the state root.
+
+    The first call in a process also sweeps what an older version left loose
+    (0644 lake entries and snapshots): a user who upgrades must not have to
+    reopen every project for their state to become private again.
+    """
+    global _swept
+    root = rlm_home()
+    for sub in ("", "lake", "state", "run"):
+        d = root / sub if sub else root
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            continue
+        _chmod_quietly(d, DIR_MODE)
+    if _swept:
+        return
+    _swept = True
+    for sub in ("lake", "state"):
+        d = root / sub
+        if not d.is_dir():
+            continue
+        for p in d.rglob("*"):
+            try:
+                os.chmod(p, DIR_MODE if p.is_dir() else FILE_MODE)
+            except OSError:
+                pass
+
+
 def project_key(project_dir: str) -> str:
     """Stable 16-char hash of a project directory (symlinks resolved)."""
     resolved = str(Path(project_dir).expanduser().resolve()).rstrip("/")
@@ -91,6 +159,10 @@ class Kernel:
 
     def __init__(self, cwd: str):
         self.cwd = cwd
+        # Private state before anything writes: the lake and the kernel snapshot
+        # hold the user's namespace in clear text (see "Private state" above).
+        ensure_private_state_root()
+        make_private_dir(lake_file_for(cwd).parent)
         self.proc = subprocess.Popen(
             [python_bin(), str(kernel_path())],
             cwd=cwd,
@@ -217,6 +289,7 @@ class ContextLake:
     """Per-project JSONL context lake (append-only writes, atomic forgets)."""
 
     def __init__(self, project_dir: str):
+        ensure_private_state_root()  # also sweeps state an older version left loose
         self.file = lake_file_for(project_dir)
         self.entries: Dict[str, dict] = {}
         self.last_mtime = 0.0
@@ -243,13 +316,14 @@ class ContextLake:
                 continue
 
     def _append(self, entry: dict) -> None:
-        self.file.parent.mkdir(parents=True, exist_ok=True)
+        make_private_dir(self.file.parent)
         with open(self.file, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        tighten(self.file)
 
     def _rewrite(self, removed: Optional[List[str]] = None) -> None:
         """Merge with what is on disk, then drop the keys removed locally."""
-        self.file.parent.mkdir(parents=True, exist_ok=True)
+        make_private_dir(self.file.parent)
         merged: Dict[str, dict] = {}
         if self.file.exists():
             for line in self.file.read_text(errors="replace").splitlines():
@@ -270,6 +344,7 @@ class ContextLake:
             "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in merged.values()),
             encoding="utf-8",
         )
+        tighten(tmp)  # the temp copy holds the whole lake too
         tmp.replace(self.file)
         self.last_mtime = 0.0
 

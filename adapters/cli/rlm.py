@@ -41,13 +41,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
     from rlm_client import (  # installed layout: rlm_client.py next to this file
         ContextLake, Kernel, LAKE_GET_MAX_CHARS, state_dir_for, snippet, rlm_home,
-        project_key,
+        project_key, make_private_dir, tighten,
     )
 except ImportError:  # repo layout: adapters/cli/rlm.py + kernel/rlm_client.py
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "kernel"))
     from rlm_client import (  # type: ignore[no-redef]
         ContextLake, Kernel, LAKE_GET_MAX_CHARS, state_dir_for, snippet, rlm_home,
-        project_key,
+        project_key, make_private_dir, tighten,
     )
 
 VERSION = "0.2.0"
@@ -169,7 +169,7 @@ class Broker:
                 self._reply(conn, {"ok": True, "names": self.kernel.list_names(), "cells": self.cells})
             elif op == "snapshot":
                 path = state_file(self.project, "kernel-state.pkl")
-                path.parent.mkdir(parents=True, exist_ok=True)
+                make_private_dir(path.parent)
                 ev = self.kernel.snapshot(str(path))
                 self._reply(conn, {"ok": ev.get("event") != "error", "path": str(path),
                                    "names": len(ev.get("names", [])), "error": ev.get("evalue")})
@@ -200,7 +200,7 @@ class Broker:
         try:
             names = self.kernel.list_names()
             target = state_file(self.project, "summary.json")
-            target.parent.mkdir(parents=True, exist_ok=True)
+            make_private_dir(target.parent)
             target.write_text(json.dumps({
                 "project": self.project,
                 "cells": self.cells,
@@ -209,6 +209,7 @@ class Broker:
                 "updated": int(time.time() * 1000),
                 "adapter": "cli",
             }, ensure_ascii=False, indent=2))
+            tighten(target)
         except Exception:
             pass
 
@@ -230,9 +231,10 @@ class Broker:
             if not names:
                 return
             path = state_file(self.project, "kernel-state.pkl")
-            path.parent.mkdir(parents=True, exist_ok=True)
+            make_private_dir(path.parent)
             self.kernel.snapshot(str(path))
             marker.write_text(str(time.time()))
+            tighten(marker)
         except Exception:
             pass
 
@@ -305,13 +307,15 @@ def _start_broker(project: str) -> None:
     import fcntl
 
     lock_file = socket_path(project).with_suffix(".lock")
-    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    make_private_dir(lock_file.parent)
     with open(lock_file, "w") as fh:
+        tighten(lock_file)
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
         try:
             if _probe(project, 1.5):
                 return  # another process started it while we waited
             log = open(log_path(project), "ab")
+            tighten(log_path(project))  # the broker's stderr: it can name paths
             subprocess.Popen(
                 [sys.executable, str(Path(__file__).resolve()), "serve", "--project", project],
                 cwd=project,

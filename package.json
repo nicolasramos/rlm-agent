@@ -18,10 +18,11 @@
     "rlm-agent-mcp": "adapters/mcp/server.py"
   },
   "scripts": {
-    "test": "python3 tests/test_kernel.py && python3 tests/test_mcp_server.py && python3 tests/test_cli.py",
+    "test": "python3 tests/test_kernel.py && python3 tests/test_mcp_server.py && python3 tests/test_cli.py && python3 tests/test_state_permissions.py",
     "test:kernel": "python3 tests/test_kernel.py",
     "test:mcp": "python3 tests/test_mcp_server.py",
     "test:cli": "python3 tests/test_cli.py",
+    "test:permissions": "python3 tests/test_state_permissions.py",
     "update": "node update.js"
   },
   "keywords": [

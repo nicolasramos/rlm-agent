@@ -38,13 +38,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
     from rlm_client import (  # installed layout: kernel.py + rlm_client.py next to this file
         ContextLake, Kernel, LAKE_GET_MAX_CHARS, state_dir_for, snippet,
-        rlm_home, project_key,
+        rlm_home, project_key, make_private_dir, tighten,
     )
 except ImportError:  # repo layout: adapters/mcp/server.py + kernel/rlm_client.py
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "kernel"))
     from rlm_client import (  # type: ignore[no-redef]
         ContextLake, Kernel, LAKE_GET_MAX_CHARS, state_dir_for, snippet,
-        rlm_home, project_key,
+        rlm_home, project_key, make_private_dir, tighten,
     )
 
 SERVER_NAME = "rlm"
@@ -88,7 +88,7 @@ def _state_file(name: str) -> Path:
 def _write_summary(names: List[dict], cells: int) -> None:
     try:
         target = _state_file("summary.json")
-        target.parent.mkdir(parents=True, exist_ok=True)
+        make_private_dir(target.parent)
         target.write_text(json.dumps({
             "project": _cwd(),
             "cells": cells,
@@ -96,6 +96,7 @@ def _write_summary(names: List[dict], cells: int) -> None:
             "updated": int(time.time() * 1000),
             "snapshot": str(_state_file("kernel-state.pkl")),
         }, ensure_ascii=False, indent=2), encoding="utf-8")
+        tighten(target)
     except Exception:
         pass
 
@@ -218,7 +219,7 @@ def _rlm_snapshot(args: dict) -> str:
     if _kernel is None:
         return "No kernel state to snapshot (ipython not used yet)."
     file = _state_file("kernel-state.pkl")
-    file.parent.mkdir(parents=True, exist_ok=True)
+    make_private_dir(file.parent)
     try:
         ev = _kernel.snapshot(str(file))
     except Exception as exc:
