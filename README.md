@@ -49,6 +49,8 @@ rlm-agent-install --editor copilot --project ~/code/my-repo   # MCP registration
 
 Restart the editor (or `/reset` in Hermes) to activate.
 
+The installer only reports activation when it could register the server, and for Claude Code and Codex that registration is done by the editor's own CLI (`claude mcp add --scope user`, `codex mcp add`) — copying files into `~/.claude/` or `~/.codex/` activates nothing on its own. When the CLI is missing or refuses, the run ends with `✗ <editor> is NOT active` and the exact command to execute, instead of a restart hint that would do nothing. When the CLI accepts but does not list the server afterwards, you get a `⚠` telling you to confirm with `<editor> mcp list`.
+
 ## Update
 
 ```bash
@@ -108,6 +110,8 @@ The installer also copies `rlm.py` next to the MCP server of every MCP-based edi
 ```
 
 Override the root with `RLM_HOME`; point one lake elsewhere with `RLM_LAKE_FILE`; pin the interpreter with `RLM_KERNEL_PYTHON`; disable autosnapshot with `RLM_AUTOSNAPSHOT_SECONDS=0`.
+
+**Permissions.** The lake and the kernel snapshot hold your namespace in clear text — every token or credential that reached a cell ends up on disk there. Everything RLM creates is therefore tightened explicitly instead of inheriting the ambient umask: directories `0700`, files `0600`, broker socket `0600`. The first run in a process also tightens state an older version left loose. Nothing outside the state root is ever chmodded. Hermes keeps its own tree under `~/.hermes/rlm-state/` and follows the same rule.
 
 ## Architecture
 

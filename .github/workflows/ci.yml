@@ -28,3 +28,5 @@ jobs:
         run: python3 tests/test_state_permissions.py
       - name: Check installer syntax
         run: node --check install.js && node --check update.js
+      - name: Run installer test suite
+        run: node tests/test_installer.mjs

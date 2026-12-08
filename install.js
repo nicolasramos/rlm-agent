@@ -130,33 +130,63 @@ function serverPath(base) {
   return join(base, "rlm", "server.py");
 }
 
+/** True when the editor's own listing already shows the rlm server. */
+function listsWith(bin, listArgs) {
+  try {
+    const r = spawnSync(bin, listArgs, { encoding: "utf-8", timeout: 60000 });
+    return r.status === 0 && /\brlm\b/.test(r.stdout || "");
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Register the MCP server with an editor CLI when it is installed. Returns true
- * when the registration ran, false when the user has to run the printed command
- * (or edit the printed config) themselves.
+ * Register the MCP server with an editor CLI when it is installed.
+ *
+ * Returns what the caller needs in order to tell the truth about activation:
+ *   { level: "ok" }                    the editor lists the server
+ *   { level: "warn", problem }         the add command exited 0 but is not listed
+ *   { level: "fail", problem, hint }   nothing was registered (no CLI, or it errored)
+ *
+ * Only "ok" — or a working fallback the caller reports as ok — means the editor
+ * will actually see the tools. Copying files under the editor's directory
+ * registers nothing by itself, so a "fail" must never be printed as a success.
  */
 function registerWithCli(bin, args, manualHint, listArgs) {
   if (!have(bin)) {
     console.log(`  ! ${bin} not found on PATH — register manually:`);
     console.log(`      ${manualHint}`);
-    return false;
+    return {
+      level: "fail",
+      problem: `the \`${bin}\` CLI is not on PATH, so the MCP server was never registered`,
+      hint: manualHint,
+    };
   }
   // Reinstalling must not fail with "already exists" and print a scary warning.
-  if (listArgs) {
-    const listed = spawnSync(bin, listArgs, { encoding: "utf-8" });
-    if (listed.status === 0 && /\brlm\b/.test(listed.stdout)) {
-      console.log(`  ✓ already registered with ${bin}`);
-      return true;
-    }
+  if (listArgs && listsWith(bin, listArgs)) {
+    console.log(`  ✓ already registered with ${bin}`);
+    return { level: "ok" };
   }
   const r = spawnSync(bin, args, { stdio: "inherit" });
   if (r.status !== 0) {
     console.log(`  ! \`${bin} ${args.join(" ")}\` failed — register manually:`);
     console.log(`      ${manualHint}`);
-    return false;
+    return {
+      level: "fail",
+      problem: `\`${bin} mcp add\` exited with status ${r.status}`,
+      hint: manualHint,
+    };
+  }
+  // An editor that accepts the command but does not persist it would otherwise
+  // look like a success. Confirm against the editor's own listing.
+  if (listArgs && !listsWith(bin, listArgs)) {
+    return {
+      level: "warn",
+      problem: `\`${bin}\` accepted the registration but does not list "rlm" — confirm with \`${bin} ${listArgs.join(" ")}\``,
+    };
   }
   console.log(`  ✓ registered with ${bin}`);
-  return true;
+  return { level: "ok" };
 }
 
 // ─── Editor definitions ──────────────────────────────────────────────────────
@@ -213,14 +243,18 @@ const EDITORS = {
       { src: join(here, "adapters", "mcp", "claude_hook.py"), dest: join(base, "rlm", "claude_hook.py") },
     ],
     instructions: (base) => upsertBlock(join(base, "CLAUDE.md"), instructions()),
+    // Claude Code reads its MCP servers from the user config that `claude mcp
+    // add` writes. The files below activate nothing on their own, so the
+    // registration is what decides whether this install is a success.
     postInstall: (base) => {
-      registerWithCli(
+      const registered = registerWithCli(
         "claude",
         ["mcp", "add", "--scope", "user", "rlm", "--", pythonBin(), serverPath(base)],
         `claude mcp add --scope user rlm -- ${pythonBin()} ${serverPath(base)}`,
         ["mcp", "list"],
       );
       installClaudeHooks(base);
+      return registered;
     },
     restart: "Restart Claude Code (or /mcp to check the server) to activate.",
   },
@@ -239,7 +273,14 @@ const EDITORS = {
         `codex mcp add rlm -- ${pythonBin()} ${serverPath(base)}`,
         ["mcp", "list"],
       );
-      if (!registered) upsertCodexToml(base);
+      if (registered.level === "fail") {
+        // config.toml is a registration path Codex reads on its own, so writing
+        // it is a success — but only here: after a successful `codex mcp add`
+        // the table already exists and a second one would be invalid TOML.
+        upsertCodexToml(base);
+        return { level: "ok" };
+      }
+      return registered;
     },
     restart: "Restart Codex to activate.",
   },
@@ -296,14 +337,24 @@ function installEditor(key, baseDir, opts = {}) {
       console.log(`  ⚠ usage rules not installed: ${e.message}`);
     }
   }
+  // What postInstall learned about activation. Files on disk are not activation:
+  // an editor only sees the tools once it has been told about the server.
+  let activation = null;
   if (def.postInstall) {
     try {
-      def.postInstall(baseDir);
+      activation = def.postInstall(baseDir) || null;
     } catch (e) {
-      console.log(`  ⚠ ${e.message}`);
+      activation = { level: "fail", problem: e.message };
     }
   }
-  console.log(`  ${def.restart}`);
+  if (activation && activation.level === "fail") {
+    console.log(`  ✗ ${def.label} is NOT active: ${activation.problem}.`);
+    console.log(`    RLM's tools will not appear in ${def.label} until that is fixed.`);
+    if (activation.hint) console.log(`      ${activation.hint}`);
+  } else {
+    if (activation && activation.level === "warn") console.log(`  ⚠ ${activation.problem}`);
+    console.log(`  ${def.restart}`);
+  }
 }
 
 // Claude Code hooks: SessionStart injects the kernel variable list, PreCompact
