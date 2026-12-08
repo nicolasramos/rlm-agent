@@ -198,22 +198,81 @@ test("claude: installing twice leaves the same files and registers once", () => 
 
 // ─── Codex ───────────────────────────────────────────────────────────────────
 
+/** Count `[mcp_servers.rlm]` table headers — two of them is invalid TOML. */
+function rlmTomlTables(text) {
+  return (text.match(/^[ \t]*\[[ \t]*mcp_servers[ \t]*\.[ \t]*rlm[ \t]*\][ \t]*$/gm) || []).length;
+}
+
+const NO_CODEX = (tmp) => ({ env: { HOME: tmp, CODEX_HOME: "" }, path: `${join(tmp, "empty-bin")}:/usr/bin:/bin` });
+
 test("codex: without the codex CLI it falls back to config.toml and says so", () => {
   const tmp = mkdtempSync(join(tmpdir(), "rlm-install-"));
   try {
-    const dir = join(tmp, "codex");
-    mkdirSync(dir, { recursive: true });
+    mkdirSync(join(tmp, "empty-bin"), { recursive: true });
+    // No `--dir`: the default (~/.codex) is the config Codex actually reads, so
+    // the fallback is a real registration. Installing twice must stay at one table.
+    const opts = NO_CODEX(tmp);
+    for (let i = 0; i < 2; i++) {
+      const r = run(["--editor", "codex"], opts);
+      assert.equal(r.status, 0, `installer exited ${r.status}: ${r.stderr}`);
+      const toml = readFileSync(join(tmp, ".codex", "config.toml"), "utf-8");
+      assert.equal(rlmTomlTables(toml), 1, `run ${i + 1}: ${rlmTomlTables(toml)} [mcp_servers.rlm] tables`);
+      assert.match(toml, /command = /, "the fallback table has no command");
+      assert.match(r.stdout, /config\.toml/, "the config.toml write was not reported");
+      assert.doesNotMatch(r.stdout, /✗/, "the config.toml fallback is a real registration, not a failure");
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
 
-    // No `codex` on PATH: the config.toml fallback is the only registration.
-    const r = run(["--editor", "codex", "--dir", dir], {
-      env: { HOME: tmp },
-      path: `${join(tmp, "empty-bin")}:/usr/bin:/bin`,
-    });
-    assert.equal(r.status, 0, `installer exited ${r.status}: ${r.stderr}`);
-    const toml = readFileSync(join(dir, "config.toml"), "utf-8");
-    assert.match(toml, /\[mcp_servers\.rlm\]/, "no [mcp_servers.rlm] fallback written");
-    assert.match(r.stdout, /config\.toml/, "the config.toml write was not reported");
-    assert.doesNotMatch(r.stdout, /✗/, "the config.toml fallback is a real registration, not a failure");
+test("codex: a config.toml that already declares rlm is left alone, not duplicated", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "rlm-install-"));
+  try {
+    mkdirSync(join(tmp, "empty-bin"), { recursive: true });
+    mkdirSync(join(tmp, ".codex"), { recursive: true });
+    // Registered by hand (or by a previous `codex mcp add`), outside our markers.
+    const file = join(tmp, ".codex", "config.toml");
+    writeFileSync(file, 'model = "gpt-5-codex"\n\n[mcp_servers.rlm]\ncommand = "/usr/bin/python3"\nargs = ["/old/server.py"]\n');
+
+    const r = run(["--editor", "codex"], NO_CODEX(tmp));
+    const toml = readFileSync(file, "utf-8");
+    assert.equal(rlmTomlTables(toml), 1, `duplicate [mcp_servers.rlm]: Codex would refuse to start\n${toml}`);
+    assert.match(toml, /gpt-5-codex/, "the user's own config was dropped");
+    assert.match(toml, /\/old\/server\.py/, "the existing registration was rewritten");
+    assert.doesNotMatch(r.stdout, /✓ \[mcp_servers\.rlm\] written/, "claimed a write that must not happen");
+    assert.match(r.stdout, /⚠|already/, "the untouched table was not reported");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("codex: a --dir Codex never reads is reported as NOT active, with no decoy config", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "rlm-install-"));
+  try {
+    mkdirSync(join(tmp, "empty-bin"), { recursive: true });
+    const elsewhere = join(tmp, "not-codex-home");
+    mkdirSync(elsewhere, { recursive: true });
+
+    const r = run(["--editor", "codex", "--dir", elsewhere], NO_CODEX(tmp));
+    const out = r.stdout + r.stderr;
+    assert.match(out, /✗|NOT active/, `a decoy config.toml was reported as activation:\n${out}`);
+    assert.doesNotMatch(out, /Restart Codex/, "promised activation for a directory Codex does not read");
+    assert.equal(existsSync(join(elsewhere, "config.toml")), false, "wrote a config.toml Codex never opens");
+    assert.match(out, /\.codex\/config\.toml/, "the hint does not say where Codex really reads");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("an option without its value is a usage error, not a Node stack trace", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "rlm-install-"));
+  try {
+    const r = run(["--editor", "codex", "--dir"], { env: { HOME: tmp } });
+    assert.notEqual(r.status, 0, "`--dir` with no value must not exit 0");
+    const out = r.stdout + r.stderr;
+    assert.doesNotMatch(out, /TypeError|node:internal|at main/, `leaked a stack trace:\n${out}`);
+    assert.match(out, /--dir needs a value/, "the missing value was not named");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

@@ -153,13 +153,13 @@ function listsWith(bin, listArgs) {
  * registers nothing by itself, so a "fail" must never be printed as a success.
  */
 function registerWithCli(bin, args, manualHint, listArgs) {
+  // The caller (installEditor) prints the verdict and the hint; printing it here
+  // too made every failure say the manual command twice.
   if (!have(bin)) {
-    console.log(`  ! ${bin} not found on PATH — register manually:`);
-    console.log(`      ${manualHint}`);
     return {
       level: "fail",
       problem: `the \`${bin}\` CLI is not on PATH, so the MCP server was never registered`,
-      hint: manualHint,
+      hint: `register it manually: ${manualHint}`,
     };
   }
   // Reinstalling must not fail with "already exists" and print a scary warning.
@@ -169,12 +169,10 @@ function registerWithCli(bin, args, manualHint, listArgs) {
   }
   const r = spawnSync(bin, args, { stdio: "inherit" });
   if (r.status !== 0) {
-    console.log(`  ! \`${bin} ${args.join(" ")}\` failed — register manually:`);
-    console.log(`      ${manualHint}`);
     return {
       level: "fail",
       problem: `\`${bin} mcp add\` exited with status ${r.status}`,
-      hint: manualHint,
+      hint: `register it manually: ${manualHint}`,
     };
   }
   // An editor that accepts the command but does not persist it would otherwise
@@ -274,11 +272,20 @@ const EDITORS = {
         ["mcp", "list"],
       );
       if (registered.level === "fail") {
-        // config.toml is a registration path Codex reads on its own, so writing
-        // it is a success — but only here: after a successful `codex mcp add`
-        // the table already exists and a second one would be invalid TOML.
-        upsertCodexToml(base);
-        return { level: "ok" };
+        // No usable `codex` CLI: fall back to the config file Codex reads on its
+        // own — but only when `base` IS that directory. A config.toml written
+        // anywhere else is a decoy Codex never opens, and appending a second
+        // [mcp_servers.rlm] table would invalidate the file (upsertCodexToml
+        // detects that and reports it instead of writing).
+        if (resolve(base) !== codexConfigDir()) {
+          return {
+            level: "fail",
+            problem:
+              `the codex CLI is not available and ${base} is not the directory Codex reads`,
+            hint: `Register where Codex looks: codex mcp add rlm -- ${pythonBin()} ${serverPath(base)} (config: ${join(codexConfigDir(), "config.toml")})`,
+          };
+        }
+        return upsertCodexToml(base);
       }
       return registered;
     },
@@ -352,7 +359,10 @@ function installEditor(key, baseDir, opts = {}) {
     console.log(`    RLM's tools will not appear in ${def.label} until that is fixed.`);
     if (activation.hint) console.log(`      ${activation.hint}`);
   } else {
-    if (activation && activation.level === "warn") console.log(`  ⚠ ${activation.problem}`);
+    if (activation && activation.level === "warn") {
+      console.log(`  ⚠ ${activation.problem}`);
+      if (activation.hint) console.log(`    ${activation.hint}`);
+    }
     console.log(`  ${def.restart}`);
   }
 }
@@ -384,6 +394,23 @@ function installClaudeHooks(base) {
 const TOML_START = "# rlm-agent:start — managed by rlm-agent; this block is replaced on reinstall";
 const TOML_END = "# rlm-agent:end";
 
+// Codex reads exactly one user-level config: $CODEX_HOME/config.toml, which
+// defaults to ~/.codex/config.toml. There is no project-local config, so a --dir
+// pointing anywhere else would produce a file Codex never reads.
+function codexConfigDir() {
+  return resolve(process.env.CODEX_HOME || join(HOME, ".codex"));
+}
+
+// Count `[mcp_servers.rlm]` table headers. A second declaration of the same
+// table makes the file invalid TOML, and Codex then refuses to load its
+// configuration at all — so this count decides whether RLM may append.
+function countRlmTomlTables(text) {
+  return (text.match(/^[ \t]*\[[ \t]*mcp_servers[ \t]*\.[ \t]*rlm[ \t]*\][ \t]*(?:#.*)?$/gm) || []).length;
+}
+
+// Returns the same {level, problem, hint} shape as registerWithCli: the caller
+// must not claim activation unless the config Codex reads actually declares the
+// server. Nothing here ever chmods or rewrites a table RLM did not write.
 function upsertCodexToml(base) {
   const file = join(base, "config.toml");
   const block = [
@@ -396,15 +423,33 @@ function upsertCodexToml(base) {
   let current = existsSync(file) ? readFileSync(file, "utf-8") : "";
   const s = current.indexOf(TOML_START);
   const e = current.indexOf(TOML_END);
-  let next;
   if (s >= 0 && e > s) {
-    next = current.slice(0, s) + block + current.slice(e + TOML_END.length);
-  } else {
-    next = current.trimEnd() + (current.trim() ? "\n\n" : "") + block + "\n";
+    // Our own block from a previous run: replace it, so reinstalling is idempotent.
+    writeFileSync(file, current.slice(0, s) + block + current.slice(e + TOML_END.length));
+    console.log(`  ✓ [mcp_servers.rlm] written to ${file}`);
+    return { level: "ok" };
+  }
+  const tables = countRlmTomlTables(current);
+  if (tables > 0) {
+    // Somebody already registered the server (by hand, or with `codex mcp add`).
+    // Appending would duplicate the table and break Codex's config outright.
+    const manual = `codex mcp add rlm -- ${pythonBin()} ${serverPath(base)}`;
+    return tables > 1
+      ? {
+          level: "fail",
+          problem: `${file} declares [mcp_servers.rlm] ${tables} times — Codex will refuse to start`,
+          hint: `Remove the duplicate tables, keeping one that runs: ${manual}`,
+        }
+      : {
+          level: "warn",
+          problem: `${file} already configures the rlm server; RLM did not modify it`,
+          hint: `Verify it points at ${serverPath(base)} (or run: ${manual})`,
+        };
   }
   mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, next);
+  writeFileSync(file, current.trimEnd() + (current.trim() ? "\n\n" : "") + block + "\n");
   console.log(`  ✓ [mcp_servers.rlm] written to ${file}`);
+  return { level: "ok" };
 }
 
 // Hermes user plugins are opt-in via `plugins.enabled` in config.yaml. Add the
@@ -478,6 +523,16 @@ async function main() {
   const dirArg = args.indexOf("--dir");
   const projectArg = args.indexOf("--project");
   const opts = { project: projectArg >= 0 ? resolve(args[projectArg + 1]) : null };
+
+  // A flag without its value used to reach resolve(undefined) and surface as a
+  // Node stack trace. Name the missing value instead.
+  for (const flag of ["--editor", "--dir", "--project"]) {
+    const i = args.indexOf(flag);
+    if (i >= 0 && (!args[i + 1] || args[i + 1].startsWith("--"))) {
+      console.error(`✗ ${flag} needs a value, e.g. rlm-agent-install ${flag} <path>`);
+      process.exit(2);
+    }
+  }
 
   const present = detectPresent();
   const allKeys = Object.keys(EDITORS);

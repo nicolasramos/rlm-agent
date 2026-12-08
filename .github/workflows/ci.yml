@@ -24,6 +24,8 @@ jobs:
         run: python3 tests/test_mcp_server.py
       - name: Run CLI test suite
         run: python3 tests/test_cli.py
+      - name: Run PI guard test suite
+        run: python3 tests/test_pi_guard.py
       - name: Run state permission suite
         run: python3 tests/test_state_permissions.py
       - name: Check installer syntax
