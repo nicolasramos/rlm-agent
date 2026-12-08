@@ -176,6 +176,77 @@ class CliStatePermissions(PermissionsTestCase):
         self.assertEqual(mode_of(entry), FILE_MODE)
 
 
+class StateRootContainment(PermissionsTestCase):
+    """The tightening must not escape the state root (NRA-5680, round 2).
+
+    `RLM_LAKE_FILE` can point at a directory RLM does not own — a shared lake on
+    a volume mount — and `lake/` can hold a symlink into someone else's tree.
+    chmodding either re-permissions files belonging to other users, which is the
+    exact opposite of what the README promises. Outside the root RLM only
+    *creates*: a new file is born 0600, an existing one keeps its mode.
+    """
+
+    def test_lake_directory_outside_the_root_is_left_alone(self) -> None:
+        outside = Path(self.tmp.name) / "shared-lake"
+        outside.mkdir()
+        os.chmod(outside, 0o755)  # a directory RLM does not own
+        self.env["RLM_LAKE_FILE"] = str(outside / "team.jsonl")
+
+        r = self.run_cli(["store", "team/logs", "--text", "shared secret"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        self.assertEqual(
+            mode_of(outside), 0o755,
+            f"RLM chmodded a directory outside its state root: {mode_of(outside):#o}",
+        )
+        created = outside / "team.jsonl"
+        self.assertTrue(created.exists(), "the external lake was never written")
+        self.assertEqual(
+            mode_of(created), FILE_MODE,
+            f"a lake RLM created must be owner-only: {mode_of(created):#o}",
+        )
+
+    def test_symlinked_lake_file_is_not_followed(self) -> None:
+        # The sweep that repairs loose state walks lake/ — it must skip links
+        # instead of chmodding whatever they point at.
+        lake = self.home / "lake"
+        lake.mkdir(parents=True)
+        target = Path(self.tmp.name) / "elsewhere" / "secret.jsonl"
+        target.parent.mkdir()
+        target.write_text('{"key":"theirs","content":"not ours"}\n')
+        os.chmod(target, 0o644)
+        (lake / "linked.jsonl").symlink_to(target)
+
+        self.populate()
+
+        self.assertEqual(
+            mode_of(target), 0o644,
+            f"RLM chmodded through a symlink in lake/: {mode_of(target):#o}",
+        )
+
+    def test_symlinked_lake_directory_is_not_followed(self) -> None:
+        outside = Path(self.tmp.name) / "shared-lake"
+        outside.mkdir()
+        os.chmod(outside, 0o755)
+        other = outside / "other.jsonl"
+        other.write_text('{"key":"theirs","content":"not ours"}\n')
+        os.chmod(other, 0o644)
+        self.home.mkdir(parents=True, exist_ok=True)
+        (self.home / "lake").symlink_to(outside, target_is_directory=True)
+
+        r = self.run_cli(["store", "team/logs", "--text", "shared secret"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        self.assertEqual(
+            mode_of(outside), 0o755,
+            f"RLM chmodded a symlinked lake directory: {mode_of(outside):#o}",
+        )
+        self.assertEqual(
+            mode_of(other), 0o644,
+            f"RLM chmodded a file inside a symlinked lake: {mode_of(other):#o}",
+        )
+
+
 class McpServerStatePermissions(PermissionsTestCase):
     """The MCP server (Claude Code, Codex, Copilot) writes the same tree."""
 

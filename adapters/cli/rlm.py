@@ -41,13 +41,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
     from rlm_client import (  # installed layout: rlm_client.py next to this file
         ContextLake, Kernel, LAKE_GET_MAX_CHARS, state_dir_for, snippet, rlm_home,
-        project_key, make_private_dir, tighten,
+        project_key, make_private_dir, tighten, tighten_snapshot,
     )
 except ImportError:  # repo layout: adapters/cli/rlm.py + kernel/rlm_client.py
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "kernel"))
     from rlm_client import (  # type: ignore[no-redef]
         ContextLake, Kernel, LAKE_GET_MAX_CHARS, state_dir_for, snippet, rlm_home,
-        project_key, make_private_dir, tighten,
+        project_key, make_private_dir, tighten, tighten_snapshot,
     )
 
 VERSION = "0.2.0"
@@ -58,13 +58,10 @@ START_TIMEOUT = 8.0
 # ─── Paths ────────────────────────────────────────────────────────────────────
 
 def run_dir() -> Path:
-    d = rlm_home() / "run"
-    d.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(d, 0o700)
-    except OSError:
-        pass
-    return d
+    # make_private_dir() tightens `run` to 0700 — but only when it really is
+    # inside the state root: a `run` that is a symlink belongs to whoever linked
+    # it, and chmodding it would reach into their tree.
+    return make_private_dir(rlm_home() / "run")
 
 
 def socket_path(project: str) -> Path:
@@ -171,6 +168,7 @@ class Broker:
                 path = state_file(self.project, "kernel-state.pkl")
                 make_private_dir(path.parent)
                 ev = self.kernel.snapshot(str(path))
+                tighten_snapshot(path)  # kernel.py creates it private but never chmods
                 self._reply(conn, {"ok": ev.get("event") != "error", "path": str(path),
                                    "names": len(ev.get("names", [])), "error": ev.get("evalue")})
             elif op == "restore":
@@ -233,6 +231,7 @@ class Broker:
             path = state_file(self.project, "kernel-state.pkl")
             make_private_dir(path.parent)
             self.kernel.snapshot(str(path))
+            tighten_snapshot(path)  # kernel.py creates it private but never chmods
             marker.write_text(str(time.time()))
             tighten(marker)
         except Exception:

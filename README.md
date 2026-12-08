@@ -111,7 +111,9 @@ The installer also copies `rlm.py` next to the MCP server of every MCP-based edi
 
 Override the root with `RLM_HOME`; point one lake elsewhere with `RLM_LAKE_FILE`; pin the interpreter with `RLM_KERNEL_PYTHON`; disable autosnapshot with `RLM_AUTOSNAPSHOT_SECONDS=0`.
 
-**Permissions.** The lake and the kernel snapshot hold your namespace in clear text — every token or credential that reached a cell ends up on disk there. Everything RLM creates is therefore tightened explicitly instead of inheriting the ambient umask: directories `0700`, files `0600`, broker socket `0600`. The first run in a process also tightens state an older version left loose. Nothing outside the state root is ever chmodded. Hermes keeps its own tree under `~/.hermes/rlm-state/` and follows the same rule.
+**Permissions.** The lake and the kernel snapshot hold your namespace in clear text — every token or credential that reached a cell ends up on disk there. Inside the state root (`~/.rlm/`, or `~/.hermes/rlm-state/` for Hermes) everything RLM creates is tightened explicitly instead of inheriting the ambient umask: directories `0700`, files `0600`, broker socket `0600`. The first run in a process also tightens state an older version left loose.
+
+Outside the state root the rule is the opposite, and it is deliberate: **RLM never changes the mode of a path it did not create.** `RLM_LAKE_FILE` can point at a directory RLM does not own (a shared lake, a volume mount) and `lake/` can hold a symlink into someone else's tree, so chmodding there would re-permission files belonging to other users. There RLM only *creates*: a new lake file is created `0600`, and an existing file or symlink keeps the mode it already had. If you point `RLM_LAKE_FILE` at a shared directory, making it private is your side of the deal.
 
 ## Architecture
 

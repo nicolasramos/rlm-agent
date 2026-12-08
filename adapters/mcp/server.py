@@ -39,12 +39,14 @@ try:
     from rlm_client import (  # installed layout: kernel.py + rlm_client.py next to this file
         ContextLake, Kernel, LAKE_GET_MAX_CHARS, state_dir_for, snippet,
         rlm_home, project_key, make_private_dir, tighten,
+        tighten_snapshot,
     )
 except ImportError:  # repo layout: adapters/mcp/server.py + kernel/rlm_client.py
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "kernel"))
     from rlm_client import (  # type: ignore[no-redef]
         ContextLake, Kernel, LAKE_GET_MAX_CHARS, state_dir_for, snippet,
         rlm_home, project_key, make_private_dir, tighten,
+        tighten_snapshot,
     )
 
 SERVER_NAME = "rlm"
@@ -120,7 +122,10 @@ def _after_cell() -> None:
     if now - _last_snapshot < AUTOSNAPSHOT_SECONDS:
         return
     try:
-        _get_kernel().snapshot(str(_state_file("kernel-state.pkl")))
+        file = _state_file("kernel-state.pkl")
+        make_private_dir(file.parent)
+        _get_kernel().snapshot(str(file))
+        tighten_snapshot(file)  # kernel.py creates it private but never chmods
     except Exception:
         return
     _last_snapshot = now
@@ -222,6 +227,7 @@ def _rlm_snapshot(args: dict) -> str:
     make_private_dir(file.parent)
     try:
         ev = _kernel.snapshot(str(file))
+        tighten_snapshot(file)  # kernel.py creates it private but never chmods
     except Exception as exc:
         return f"Snapshot failed: {exc}"
     if ev.get("event") == "error":

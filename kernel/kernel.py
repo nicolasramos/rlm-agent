@@ -82,26 +82,48 @@ _ALWAYS_SKIP = {
 # The context lake and the kernel snapshot hold the user's namespace in clear
 # text: every token or credential that reached a cell ends up on disk here. So
 # nothing RLM writes is left to the ambient umask — 0700 for directories, 0600
-# for files. kernel.py is copied standalone into every editor's directory, so
-# these helpers are deliberately self-contained (no import from rlm_client).
+# for files.
+#
+# kernel.py is copied standalone into every editor's directory and therefore knows
+# nothing about which tree is "its" state root, so it follows the conservative
+# half of the rule and **never chmods**: it only sets the mode at *creation*.
+# A path that already exists — or a symlink, which may point into someone else's
+# tree — keeps the mode it had. The adapters (kernel/rlm_client.py) own the state
+# root and do the chmod-based tightening there.
 
 DIR_MODE = 0o700
 FILE_MODE = 0o600
 
 
-def _chmod_quietly(path: str, mode: int) -> None:
+def _private_dir(path: str) -> None:
+    """mkdir -p, requesting 0700 for the directories it creates.
+
+    No chmod: an existing directory is left exactly as it is, and the mode request
+    is only honoured by the umask of the creating process (the adapters tighten
+    what lives inside the state root).
+    """
+    if not path:
+        return
     try:
-        os.chmod(path, mode)
+        os.makedirs(path, mode=DIR_MODE, exist_ok=True)
     except OSError:
         pass
 
 
-def _private_dir(path: str) -> None:
-    """mkdir -p and tighten to 0700 (also tightens a dir an older version left loose)."""
-    if not path:
+def _create_private(path: str) -> None:
+    """Create `path` empty with mode 0600, if it is not there yet.
+
+    Creation-time mode is the only lever this module has: it never re-permissions
+    a file it did not create, and `lexists` keeps it from following a dangling
+    symlink into a tree it does not own.
+    """
+    if not path or os.path.lexists(path):
         return
-    os.makedirs(path, exist_ok=True)
-    _chmod_quietly(path, DIR_MODE)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, FILE_MODE)
+    except OSError:
+        return
+    os.close(fd)
 
 
 # ─── Protocol plumbing ────────────────────────────────────────────────────────
@@ -307,16 +329,17 @@ def _snapshot(path: str) -> dict[str, Any]:
     except ImportError:
         payload = pickle.dumps({k: v for k, v in ns.items() if _picklable(v)})
     _private_dir(os.path.dirname(os.path.abspath(path)))
+    # The whole namespace, in clear text: private from the first byte it writes.
+    _create_private(path)
     with open(path, "wb") as f:
         f.write(payload)
-    _chmod_quietly(path, FILE_MODE)  # the whole namespace, in clear text
     manifest = {
         k: {"type": type(v).__name__, "repr": _safe_repr(v, MAX_NAME_REPR_CHARS)}
         for k, v in ns.items()
     }
+    _create_private(path + ".json")
     with open(path + ".json", "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2, default=str)
-    _chmod_quietly(path + ".json", FILE_MODE)
     return {"ok": True, "path": path, "names": sorted(manifest), "bytes": len(payload)}
 
 
@@ -405,9 +428,9 @@ class _LakeBridge:
         if not self._file:
             raise RuntimeError("context lake is not configured (RLM_LAKE_FILE unset)")
         _private_dir(os.path.dirname(self._file))
+        _create_private(self._file)  # never chmod an existing lake, link or not
         with open(self._file, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        _chmod_quietly(self._file, FILE_MODE)
 
     def store(self, key: str, content: Any, tags: list[str] | None = None) -> dict[str, Any]:
         """Store a value (str, list, dict...) in the context lake under key."""
@@ -476,8 +499,8 @@ class _LakeBridge:
         if removed and self._file:
             lock_path = self._file + ".lock"
             _private_dir(os.path.dirname(lock_path))
+            _create_private(lock_path)
             lock_fd = open(lock_path, "w")
-            _chmod_quietly(lock_path, FILE_MODE)
             try:
                 fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
                 # Read back the lake file under lock to get concurrent writes,
@@ -499,10 +522,12 @@ class _LakeBridge:
                     pass
                 for k in removed:
                     fresh.pop(k, None)
+                # Recreated at 0600 only if the lake vanished mid-forget; an
+                # existing file keeps its mode (RLM never re-permissions it).
+                _create_private(self._file)
                 with open(self._file, "w", encoding="utf-8") as f:
                     for e in fresh.values():
                         f.write(json.dumps(e, ensure_ascii=False) + "\n")
-                _chmod_quietly(self._file, FILE_MODE)
             finally:
                 fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
                 lock_fd.close()

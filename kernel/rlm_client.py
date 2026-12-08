@@ -37,11 +37,17 @@ def rlm_home() -> Path:
 
 # ─── Private state ────────────────────────────────────────────────────────────
 # The lake and the kernel snapshot hold the user's namespace in clear text: every
-# token or credential that reached a cell ends up on disk here. So every path RLM
-# creates is tightened explicitly instead of inheriting the ambient umask — 0700
-# for directories, 0600 for files. chmod *after* creation is what makes that hold
-# under a permissive umask (000) as well, and it also tightens state an older
-# version left loose. Nothing outside the state root is ever chmodded.
+# token or credential that reached a cell ends up on disk here. Inside the state
+# root RLM therefore tightens what it creates — 0700 for directories, 0600 for
+# files — with a chmod after creation, which is what makes the mode hold under a
+# permissive umask (000) and what repairs state an older version left loose.
+#
+# Outside the state root the rule is strict: **RLM never changes the mode of a path
+# it did not create.** `RLM_LAKE_FILE` can point at a directory RLM does not own (a
+# shared lake, a volume mount) and `lake/` can hold a symlink into someone else's
+# tree, so chmodding there would reach files belonging to other users. Outside the
+# root RLM only creates: `create_private()` makes a new file with mode 0600 and an
+# existing one keeps the mode it already had.
 
 DIR_MODE = 0o700
 FILE_MODE = 0o600
@@ -54,20 +60,75 @@ def _chmod_quietly(path: Any, mode: int) -> None:
         pass
 
 
+def _is_link(path: Any) -> bool:
+    try:
+        return os.path.islink(path)
+    except OSError:
+        return False
+
+
+def _inside_root(path: Any) -> bool:
+    """True when `path` is the state root or lives under it.
+
+    Compared on *resolved* paths: `<root>/lake` is textually inside the root even
+    when `lake` is a symlink into someone else's tree, and chmodding it would
+    follow the link. `rlm_home()` may itself be a symlink, so both sides resolve.
+    """
+    root = Path(os.path.realpath(rlm_home()))
+    resolved = Path(os.path.realpath(str(path)))
+    return resolved == root or root in resolved.parents
+
+
 def make_private_dir(path: Any) -> Path:
-    """mkdir -p `path`, then tighten it (0700) and the state root above it."""
+    """mkdir -p `path`; tighten it (0700) only when it is inside the state root."""
     p = Path(path)
     p.mkdir(parents=True, exist_ok=True)
-    _chmod_quietly(p, DIR_MODE)
-    root = rlm_home()
-    if p == root or root in p.parents:
-        _chmod_quietly(root, DIR_MODE)
+    if _inside_root(p):
+        _chmod_quietly(p, DIR_MODE)
+        _chmod_quietly(rlm_home(), DIR_MODE)
     return p
 
 
 def tighten(path: Any) -> None:
-    """chmod 0600 a file RLM just wrote (or is about to read back)."""
+    """chmod 0600 a file RLM wrote.
+
+    Only inside the state root, and never through a symlink: the link may point at
+    a file RLM has no business re-permissioning.
+    """
+    if _is_link(path) or not _inside_root(path):
+        return
     _chmod_quietly(path, FILE_MODE)
+
+
+def create_private(path: Any, flags: int = os.O_WRONLY | os.O_CREAT | os.O_APPEND) -> None:
+    """Pre-create `path` with mode 0600 if it does not exist yet.
+
+    This is how a lake placed outside the state root (``RLM_LAKE_FILE``) stays
+    private without RLM ever chmodding a path it did not create: the mode is set at
+    creation time, and an existing file — or a symlink — is left exactly as it was.
+    """
+    p = str(path)
+    # lexists, not exists: a dangling symlink must not be followed into a tree
+    # RLM does not own (same guard kernel.py uses).
+    if os.path.lexists(p):
+        return
+    try:
+        fd = os.open(p, flags | os.O_CREAT, FILE_MODE)
+    except OSError:
+        return
+    os.close(fd)
+
+
+def tighten_snapshot(path: Any) -> None:
+    """Tighten a snapshot the kernel process just wrote.
+
+    kernel.py is standalone and never chmods (see its Private state note), so the
+    adapter that asked for the snapshot tightens both artefacts: the pickle and
+    the JSON manifest next to it.
+    """
+    p = Path(path)
+    tighten(p)
+    tighten(str(p) + ".json")
 
 
 _swept = False
@@ -88,15 +149,20 @@ def ensure_private_state_root() -> None:
             d.mkdir(parents=True, exist_ok=True)
         except OSError:
             continue
-        _chmod_quietly(d, DIR_MODE)
+        # A `lake` or `state` entry that is a symlink belongs to whoever created
+        # the link: chmodding it would reach through into their tree.
+        if not _is_link(d):
+            _chmod_quietly(d, DIR_MODE)
     if _swept:
         return
     _swept = True
     for sub in ("lake", "state"):
         d = root / sub
-        if not d.is_dir():
+        if _is_link(d) or not d.is_dir():
             continue
         for p in d.rglob("*"):
+            if _is_link(p):
+                continue
             try:
                 os.chmod(p, DIR_MODE if p.is_dir() else FILE_MODE)
             except OSError:
@@ -317,6 +383,7 @@ class ContextLake:
 
     def _append(self, entry: dict) -> None:
         make_private_dir(self.file.parent)
+        create_private(self.file)  # a lake RLM creates is 0600 from the first byte
         with open(self.file, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
         tighten(self.file)
@@ -340,6 +407,10 @@ class ContextLake:
         for k in removed or []:
             merged.pop(k, None)
         tmp = self.file.with_suffix(".tmp")
+        # The temp copy holds the whole lake, so it must not be born world-readable
+        # either — and outside the state root this creation-time mode is the only
+        # lever RLM has (see the Private state rule above).
+        create_private(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
         tmp.write_text(
             "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in merged.values()),
             encoding="utf-8",

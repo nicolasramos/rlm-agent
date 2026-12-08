@@ -103,16 +103,31 @@ def _state_root() -> Path:
     return Path.home() / ".hermes" / "rlm-state"
 
 
+def _inside_root(path) -> bool:
+    """True when `path` is the state root or lives under it.
+
+    Resolved on both sides: a `lake` entry that is a symlink reads as inside the
+    root while pointing outside it, and chmodding it would follow the link.
+    """
+    root = Path(os.path.realpath(_state_root()))
+    resolved = Path(os.path.realpath(str(path)))
+    return resolved == root or root in resolved.parents
+
+
 def _private_dir(path):
+    """mkdir -p; tighten (0700) only inside the state root."""
     p = Path(path)
     p.mkdir(parents=True, exist_ok=True)
-    _chmod_quietly(p, DIR_MODE)
-    root = _state_root()
-    if p == root or root in p.parents:
-        _chmod_quietly(root, DIR_MODE)
+    if _inside_root(p):
+        _chmod_quietly(p, DIR_MODE)
+        _chmod_quietly(_state_root(), DIR_MODE)
 
 
 def _tighten_file(path):
+    """chmod 0600 a file RLM wrote — inside the state root only, and never
+    through a symlink, which may point at a file RLM does not own."""
+    if os.path.islink(path) or not _inside_root(path):
+        return
     _chmod_quietly(path, FILE_MODE)
 
 
