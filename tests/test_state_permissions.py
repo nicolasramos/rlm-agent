@@ -247,6 +247,75 @@ class StateRootContainment(PermissionsTestCase):
         )
 
 
+class LakeRewriteContract(PermissionsTestCase):
+    """`rlm forget` rewrites the whole lake through a temp file and a rename.
+
+    The README promises that outside the state root RLM never changes the mode of
+    a path it did not create, and that an existing symlink keeps its nature. A
+    rename over the lake breaks both promises: it installs the temp file's 0600
+    over a pre-existing lake, and it replaces a symlink with a regular file.
+    A hardlink is the same problem inside the root — it shares an inode with a
+    file RLM does not own.
+    """
+
+    def _store_then_forget(self) -> None:
+        stored = self.run_cli(["store", "keep/me", "--text", "kept"])
+        self.assertEqual(stored.returncode, 0, stored.stderr)
+        dropped = self.run_cli(["forget", "drop/"])
+        self.assertEqual(dropped.returncode, 0, dropped.stderr)
+
+    def test_forget_keeps_the_mode_of_an_existing_external_lake(self) -> None:
+        outside = Path(self.tmp.name) / "shared"
+        outside.mkdir()
+        os.chmod(outside, 0o755)
+        lake = outside / "team.jsonl"
+        lake.write_text('{"key":"drop/me","content":"x"}\n')
+        os.chmod(lake, 0o644)  # a lake that was there before RLM ran
+        self.env["RLM_LAKE_FILE"] = str(lake)
+
+        self._store_then_forget()
+
+        self.assertEqual(
+            mode_of(lake), 0o644,
+            f"forget re-permissioned a lake RLM did not create: {mode_of(lake):#o}",
+        )
+        self.assertIn("keep/me", lake.read_text(), "the rewrite lost the new entry")
+        self.assertNotIn("drop/me", lake.read_text(), "the rewrite did not drop the entry")
+        self.assertEqual(list(outside.glob("*.tmp")), [], "left a temp file behind")
+
+    def test_forget_does_not_replace_a_symlinked_lake(self) -> None:
+        outside = Path(self.tmp.name) / "shared"
+        outside.mkdir()
+        os.chmod(outside, 0o755)
+        real = outside / "real.jsonl"
+        real.write_text('{"key":"drop/me","content":"x"}\n')
+        os.chmod(real, 0o644)
+        link = Path(self.tmp.name) / "team-link.jsonl"
+        link.symlink_to(real)
+        self.env["RLM_LAKE_FILE"] = str(link)
+
+        self._store_then_forget()
+
+        self.assertTrue(os.path.islink(link), "forget replaced the symlink with a regular file")
+        self.assertIn("keep/me", real.read_text(), "the rewrite did not reach the link target")
+
+    def test_hardlinked_lake_entry_is_not_tightened(self) -> None:
+        lake = self.home / "lake"
+        lake.mkdir(parents=True)
+        foreign = Path(self.tmp.name) / "foreign.jsonl"
+        foreign.write_text('{"key":"theirs","content":"not ours"}\n')
+        os.chmod(foreign, 0o644)
+        os.link(foreign, lake / "hard.jsonl")  # same inode, two names
+
+        r = self.run_cli(["store", "mine/x", "--text", "m"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        self.assertEqual(
+            mode_of(foreign), 0o644,
+            f"RLM tightened an inode it shares with a file outside the root: {mode_of(foreign):#o}",
+        )
+
+
 class McpServerStatePermissions(PermissionsTestCase):
     """The MCP server (Claude Code, Codex, Copilot) writes the same tree."""
 

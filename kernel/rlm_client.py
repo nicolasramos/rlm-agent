@@ -67,6 +67,18 @@ def _is_link(path: Any) -> bool:
         return False
 
 
+def _is_shared_inode(path: Any) -> bool:
+    """True when `path` shares its inode with another name (a hardlink).
+
+    A hardlink inside `lake/` is as good as a symlink for this rule: chmodding it
+    re-permissions the other name too, which may live outside the state root.
+    """
+    try:
+        return os.stat(path).st_nlink > 1
+    except OSError:
+        return False
+
+
 def _inside_root(path: Any) -> bool:
     """True when `path` is the state root or lives under it.
 
@@ -95,7 +107,7 @@ def tighten(path: Any) -> None:
     Only inside the state root, and never through a symlink: the link may point at
     a file RLM has no business re-permissioning.
     """
-    if _is_link(path) or not _inside_root(path):
+    if _is_link(path) or _is_shared_inode(path) or not _inside_root(path):
         return
     _chmod_quietly(path, FILE_MODE)
 
@@ -163,6 +175,8 @@ def ensure_private_state_root() -> None:
         for p in d.rglob("*"):
             if _is_link(p):
                 continue
+            if not p.is_dir() and _is_shared_inode(p):
+                continue  # a hardlink shares its inode with a name we do not own
             try:
                 os.chmod(p, DIR_MODE if p.is_dir() else FILE_MODE)
             except OSError:
@@ -406,17 +420,29 @@ class ContextLake:
             merged[k] = e
         for k in removed or []:
             merged.pop(k, None)
+        payload = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in merged.values())
         tmp = self.file.with_suffix(".tmp")
         # The temp copy holds the whole lake, so it must not be born world-readable
         # either — and outside the state root this creation-time mode is the only
         # lever RLM has (see the Private state rule above).
         create_private(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
-        tmp.write_text(
-            "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in merged.values()),
-            encoding="utf-8",
-        )
+        tmp.write_text(payload, encoding="utf-8")
         tighten(tmp)  # the temp copy holds the whole lake too
-        tmp.replace(self.file)
+        if self.file.is_symlink() or not _inside_root(self.file):
+            # A rename would install the temp file's mode over a path RLM did not
+            # create, and would replace a symlink with a regular file. Writing in
+            # place follows the link and keeps the mode it already had — the same
+            # contract `_append` keeps by opening with "a".
+            try:
+                with open(self.file, "w", encoding="utf-8") as f:
+                    f.write(payload)
+            finally:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        else:
+            tmp.replace(self.file)  # atomic, and inside the root the file is ours
         self.last_mtime = 0.0
 
     def store(self, key: str, content: str, tags: Optional[List[str]] = None,

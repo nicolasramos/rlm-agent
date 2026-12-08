@@ -123,10 +123,18 @@ def _private_dir(path):
         _chmod_quietly(_state_root(), DIR_MODE)
 
 
+def _shared_inode(path) -> bool:
+    """True when `path` shares its inode with another name (a hardlink)."""
+    try:
+        return os.stat(path).st_nlink > 1
+    except OSError:
+        return False
+
+
 def _tighten_file(path):
-    """chmod 0600 a file RLM wrote — inside the state root only, and never
-    through a symlink, which may point at a file RLM does not own."""
-    if os.path.islink(path) or not _inside_root(path):
+    """chmod 0600 a file RLM wrote — inside the state root only, never through a
+    symlink and never a hardlink: both may lead to a file RLM does not own."""
+    if os.path.islink(path) or _shared_inode(path) or not _inside_root(path):
         return
     _chmod_quietly(path, FILE_MODE)
 
